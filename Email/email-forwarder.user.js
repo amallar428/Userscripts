@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Outlook Email Forwarder
 // @namespace    https://github.com/amallar428/Userscripts
-// @version      1.2.2
+// @version      1.2.3
 // @description  Prepare batches of Outlook forwards from a selected folder and message filter
 // @author       amallar428
 // @match        https://outlook.cloud.microsoft/*
@@ -37,6 +37,7 @@
         mentions: { name: 'Mentions me', labels: ['mentions me', '@mentions me', '@mentions'] },
         calendar: { name: 'Has calendar invites', labels: ['has calendar invites', 'has calendar invitations'] }
     };
+    const VIEW_FILTER_OPTIONS = '[role="menuitemradio"][name="viewFilter"]';
 
     const state = {
         folder: DEFAULT_FOLDER,
@@ -213,20 +214,41 @@
         throw new Error(`Could not verify “${folder}”. Expand Outlook’s folder pane and select the folder, then click Arm Folder.`);
     }
 
+    function filterLabels(el) {
+        return [el.getAttribute('aria-label'), el.getAttribute('title'), el.textContent].map(fold);
+    }
+
+    function filterKey(text) {
+        return Object.keys(FILTERS).find(key => FILTERS[key].labels.includes(text));
+    }
+
+    function checkedOutlookFilter(options) {
+        const checked = options.filter(el => el.getAttribute('aria-checked') === 'true');
+        if (checked.length !== 1) return null;
+        const keys = new Set(filterLabels(checked[0]).map(filterKey).filter(Boolean));
+        return keys.size === 1 ? [...keys][0] : null;
+    }
+
     function activeFilter() {
+        const menuOptions = query(VIEW_FILTER_OPTIONS);
+        if (menuOptions.length) return checkedOutlookFilter(menuOptions);
+
         const explicit = new Set();
         const plain = new Set();
         const checkedMenuItems = '[role="menuitemradio"][aria-checked="true"]';
-        for (const el of query('button,[role="button"],[role="combobox"],' + checkedMenuItems)) {
+        const trigger = document.getElementById('mailListFilterMenu');
+        const controls = visible(trigger) ? [trigger] :
+            query('button,[role="button"],[role="combobox"],' + checkedMenuItems);
+        for (const el of controls) {
             if (el.closest('nav,[role="navigation"],[role="tree"],[role="dialog"],' +
                 '[role="option"],[role="row"],[role="listitem"],[data-message-id],[data-item-id]')) continue;
             if (el.closest('[role="menu"]') && !el.matches(checkedMenuItems)) continue;
 
-            for (const text of [el.getAttribute('aria-label'), el.getAttribute('title'), el.textContent].map(fold)) {
+            for (const text of filterLabels(el)) {
                 const prefixed = text.match(/^filter(?: by)?\s*[:,–-]\s*(.+)$/) ||
                     text.match(/^filter(?: by)?\s*\((.+)\)$/);
                 const name = prefixed ? norm(prefixed[1]) : text;
-                const match = Object.keys(FILTERS).find(key => FILTERS[key].labels.includes(name));
+                const match = filterKey(name);
                 if (match) (prefixed || el.matches(checkedMenuItems) ? explicit : plain).add(match);
             }
         }
@@ -235,10 +257,43 @@
         return matches.size === 1 ? [...matches][0] : null;
     }
 
-    function verifyView(settings) {
+    async function inspectOutlookFilterMenu(url) {
+        const trigger = document.getElementById('mailListFilterMenu');
+        if (!visible(trigger) || trigger.disabled || trigger.getAttribute('aria-disabled') === 'true') return null;
+
+        const wasOpen = trigger.getAttribute('aria-expanded') === 'true' || query(VIEW_FILTER_OPTIONS).length > 0;
+        if (!wasOpen) trigger.click();
+        try {
+            // Some Outlook layouts only expose the current view as a checked menu option.
+            for (let attempt = 0; attempt < 20; attempt++) {
+                if (folderUrl() !== url || !trigger.isConnected) return null;
+                const filter = checkedOutlookFilter(query(VIEW_FILTER_OPTIONS));
+                if (filter) return filter;
+                await sleep(50);
+            }
+            return null;
+        } finally {
+            if (!wasOpen && folderUrl() === url && trigger.isConnected) {
+                const [option] = query(VIEW_FILTER_OPTIONS);
+                if (option) {
+                    option.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+                } else if (trigger.getAttribute('aria-expanded') === 'true') {
+                    trigger.click();
+                }
+            }
+        }
+    }
+
+    async function verifyView(settings) {
+        const url = folderUrl();
         verifySourceFolder(settings.folder);
 
-        const active = activeFilter();
+        let active = activeFilter();
+        if (!active) {
+            active = await inspectOutlookFilterMenu(url);
+            if (folderUrl() !== url) throw new Error('Outlook changed folders while checking the filter. Try again.');
+            verifySourceFolder(settings.folder);
+        }
         if (active !== settings.filter) {
             const filter = FILTERS[settings.filter];
             const detail = active ? `Outlook currently shows “${FILTERS[active].name}”.` :
@@ -411,7 +466,8 @@
         try {
             readSettings();
             verifyArmed();
-            verifyView(state);
+            await verifyView(state);
+            if (paused) return;
 
             if (buttons(/^Send(?:\s*\(Ctrl\+Enter\))?$/i).length) {
                 throw new Error('Close existing email drafts first.');
@@ -435,7 +491,7 @@
 
             if (state.dryRun) {
                 for (const r of candidates) log(r.summary);
-                log('DRY RUN complete. No Outlook controls clicked.');
+                log('DRY RUN complete. No messages selected or drafts opened.');
                 return;
             }
 
@@ -444,8 +500,9 @@
                 `“${state.folder}” (${FILTERS[state.filter].name}) to ${state.email}?`
             )) return;
 
+            await verifyView(state);
+            if (paused) return;
             verifyArmed();
-            verifyView(state);
             rememberBatch(candidates);
             selectRows(candidates);
 
@@ -517,41 +574,44 @@
 
         const p = state.pending;
 
-        // Only unread-only batches can safely have their unread status restored.
-        if (p.filter === 'unread' && p.folderUrl === folderUrl()) {
-            try {
-                verifyView(p);
-
-                const rows = getRows().filter(selected);
-                const actual = rows.map(r => r.key).sort().join('|');
-                const expected = p.keys.slice().sort().join('|');
-
-                const markUnread = buttons(/^Mark as unread$/i);
-
-                if (
-                    actual === expected &&
-                    markUnread.length === 1 &&
-                    !buttons(/^Send(?:\s*\(Ctrl\+Enter\))?$/i).length
-                ) {
-                    markUnread[0].click();
-                    log('Requested restoration of unread status.');
-                }
-            } catch (_) {
-                // Leave uncertain source messages untouched.
-            }
-        }
-
-        const history = state.forwarded[p.folderUrl] ||= {};
-        for (const key of p.keys) {
-            history[key] = Date.now();
-        }
-
-        state.pending = null;
-
-        save();
+        running = true;
         update();
+        try {
+            // Only unread-only batches can safely have their unread status restored.
+            if (p.filter === 'unread' && p.folderUrl === folderUrl()) {
+                try {
+                    await verifyView(p);
 
-        log('Recorded ' + p.keys.length + ' forwarded message(s).');
+                    const rows = getRows().filter(selected);
+                    const actual = rows.map(r => r.key).sort().join('|');
+                    const expected = p.keys.slice().sort().join('|');
+
+                    const markUnread = buttons(/^Mark as unread$/i);
+
+                    if (
+                        actual === expected &&
+                        markUnread.length === 1 &&
+                        !buttons(/^Send(?:\s*\(Ctrl\+Enter\))?$/i).length
+                    ) {
+                        markUnread[0].click();
+                        log('Requested restoration of unread status.');
+                    }
+                } catch (_) {
+                    // Leave uncertain source messages untouched.
+                }
+            }
+
+            const history = state.forwarded[p.folderUrl] ||= {};
+            for (const key of p.keys) {
+                history[key] = Date.now();
+            }
+            state.pending = null;
+            save();
+            log('Recorded ' + p.keys.length + ' forwarded message(s).');
+        } finally {
+            running = false;
+            update();
+        }
 
         if (!paused && confirm('Prepare the next batch?')) {
             running = true;
@@ -580,15 +640,14 @@
         }
     }
 
-    function arm() {
-        if (running) return;
-        try {
-            if (state.pending) {
-                throw new Error('Resolve pending batch first.');
-            }
+    async function arm() {
+        if (running || state.pending) return;
 
+        running = true;
+        update();
+        try {
             readSettings();
-            verifyView(state);
+            await verifyView(state);
 
             state.armed = {
                 folderUrl: folderUrl(),
@@ -598,11 +657,13 @@
             };
 
             save();
-            update();
             log(`Armed “${state.folder}” (${FILTERS[state.filter].name}) for ${state.email}.`);
 
         } catch (e) {
             log(e.message);
+        } finally {
+            running = false;
+            update();
         }
     }
 
