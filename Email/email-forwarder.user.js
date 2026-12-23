@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Outlook Email Forwarder
 // @namespace    https://github.com/amallar428/Userscripts
-// @version      1.2.5
+// @version      1.2.6
 // @description  Prepare batches of Outlook forwards from a selected folder and message filter
 // @author       amallar428
 // @match        https://outlook.cloud.microsoft/*
@@ -249,7 +249,10 @@
                     text.match(/^filter(?: by)?\s*\((.+)\)$/);
                 const name = prefixed ? norm(prefixed[1]) : text;
                 const match = filterKey(name);
-                if (match) (prefixed || el.matches(checkedMenuItems) ? explicit : plain).add(match);
+                if (!match) continue;
+                if (prefixed || el.matches(checkedMenuItems)) explicit.add(match);
+                // A bare “All” or “Unread” elsewhere on the page may be an unrelated button.
+                else if (el === trigger) plain.add(match);
             }
         }
 
@@ -257,88 +260,26 @@
         return matches.size === 1 ? [...matches][0] : null;
     }
 
-    function outlookFilterMenuOpen(options = query(VIEW_FILTER_OPTIONS)) {
-        return options.length > 0 ||
-            document.getElementById('mailListFilterMenu')?.getAttribute('aria-expanded') === 'true';
-    }
-
-    async function observeOutlookFilterMenu(url) {
-        const trigger = document.getElementById('mailListFilterMenu');
-        if (!outlookFilterMenuOpen() &&
-            (!visible(trigger) || trigger.disabled || trigger.getAttribute('aria-disabled') === 'true')) return null;
-
-        let sawMenu = false;
-        let latest = null;
-        let choiceMade = false;
-        let askedToClose = false;
-        function noteChoice(event) {
-            if (event.type !== 'click' && !['Enter', ' ', 'Spacebar'].includes(event.key)) return;
-            if (event.target?.closest?.(VIEW_FILTER_OPTIONS)) {
-                sawMenu = true;
-                choiceMade = true;
-                return;
-            }
-            const button = event.target?.closest?.('button,[role="button"]');
-            const clear = button && filterLabels(button).some(text => /^clear (?:the )?filters?$/.test(text));
-            if (sawMenu && (clear || event.target?.closest?.('#mailListFilterMenu'))) choiceMade = true;
-        }
-
-        document.addEventListener('click', noteChoice, true);
-        document.addEventListener('keydown', noteChoice, true);
-        try {
-            if (!outlookFilterMenuOpen()) {
-                log('Open Outlook’s Filter menu so the script can read the checked option (20 seconds).');
-            }
-            for (let attempt = 0; attempt < 200; attempt++) {
-                if (paused || folderUrl() !== url) return null;
-                const options = query(VIEW_FILTER_OPTIONS);
-                if (outlookFilterMenuOpen(options)) {
-                    sawMenu = true;
-                    if (options.length) latest = checkedOutlookFilter(options);
-                    if (latest && !choiceMade && !askedToClose) {
-                        askedToClose = true;
-                        log(`Outlook shows “${FILTERS[latest].name}”. Click a blank area to close the menu.`);
-                    }
-                } else if (sawMenu) {
-                    const active = activeFilter();
-                    if (active || !choiceMade) return active || latest;
-
-                    // The menu closed on a selection; the last checked item may be stale.
-                    log('The filter may have changed. Reopen Outlook’s Filter menu to verify the new selection.');
-                    sawMenu = false;
-                    latest = null;
-                    choiceMade = false;
-                    askedToClose = false;
-                }
-                await sleep(100);
-            }
-            return null;
-        } finally {
-            document.removeEventListener('click', noteChoice, true);
-            document.removeEventListener('keydown', noteChoice, true);
-        }
-    }
-
-    function requireFilter(expected, active) {
-        if (active === expected) return;
-        const filter = FILTERS[expected];
-        const detail = active ? `Outlook currently shows “${FILTERS[active].name}”.` :
-            'The active Outlook filter could not be verified.';
-        throw new Error(`Select “${filter.menu || filter.name}” in Outlook’s Filter menu. ${detail}`);
-    }
-
-    async function verifyView(settings) {
-        const url = folderUrl();
+    // Returns whether Outlook's filter was confirmed. Clicking the filter button while a
+    // filter is active clears it, so an unreadable filter is reported rather than probed.
+    function verifyView(settings) {
         verifySourceFolder(settings.folder);
 
-        let active = activeFilter();
-        if (!active || outlookFilterMenuOpen()) {
-            active = await observeOutlookFilterMenu(url);
-            if (paused) return;
-            if (folderUrl() !== url) throw new Error('Outlook changed folders while checking the filter. Try again.');
-            verifySourceFolder(settings.folder);
+        const active = activeFilter();
+        if (active && active !== settings.filter) {
+            const filter = FILTERS[settings.filter];
+            throw new Error(`Select “${filter.menu || filter.name}” in Outlook’s Filter menu. ` +
+                `Outlook currently shows “${FILTERS[active].name}”.`);
         }
-        requireFilter(settings.filter, active);
+        return !!active;
+    }
+
+    function unreadableFilterNote() {
+        const trigger = document.getElementById('mailListFilterMenu');
+        const text = visible(trigger) ? label(trigger) : '';
+        return 'Outlook doesn’t show which filter is active' +
+            (text ? ` (its button reads “${text}”)` : '') +
+            `, so make sure “${FILTERS[state.filter].name}” is applied.`;
     }
 
     function verifyArmed() {
@@ -406,6 +347,8 @@
                 key: hash(id ? 'id:' + id : conversation ? 'conversation:' + conversation :
                     focusableRowId ? 'row:' + focusableRowId : 'text:' + summary),
                 legacyKey,
+                // Outlook starts an unread row's accessible label with “Unread”.
+                unread: /^unread\b/i.test(norm((el.closest('[role="option"]') || el).getAttribute('aria-label'))),
                 summary: summary.slice(0, 180)
             };
         }).filter(Boolean);
@@ -485,6 +428,7 @@
             ...state.armed,
             keys: rows.map(r => r.key),
             summaries: rows.map(r => r.summary),
+            unread: rows.every(r => r.unread),
             created: new Date().toISOString()
         };
 
@@ -535,8 +479,7 @@
         try {
             readSettings();
             verifyArmed();
-            await verifyView(state);
-            if (paused) return;
+            const filterVerified = verifyView(state);
 
             if (buttons(/^Send(?:\s*\(Ctrl\+Enter\))?$/i).length) {
                 throw new Error('Close existing email drafts first.');
@@ -553,14 +496,21 @@
             const size = state.mode === 'individual'
                 ? 1 : state.batchSize;
 
-            let candidates = rows.filter(r => !done[r.key] && !(r.legacyKey && done[r.legacyKey])).slice(0, size);
+            // Row labels identify unread messages even when the filter itself is unreadable.
+            const unreadOnly = state.filter === 'unread' && !filterVerified && rows.some(r => r.unread);
+            const eligible = unreadOnly ? rows.filter(r => r.unread) : rows;
+            let candidates = eligible
+                .filter(r => !done[r.key] && !(r.legacyKey && done[r.legacyKey])).slice(0, size);
 
             if (!candidates.length) {
-                log(`All ${rows.length} recognized message(s) are already in the forwarding history. Scroll for more.`);
+                log(`All ${eligible.length} matching message(s) are already in the forwarding history. Scroll for more.`);
                 return;
             }
 
             log('Found ' + candidates.length + ' candidate(s).');
+            const filterNote = filterVerified || unreadOnly || state.filter === 'all' ? '' : unreadableFilterNote();
+            if (unreadOnly) log('Included only messages Outlook labels as unread.');
+            if (filterNote) log(filterNote);
             const unavailable = candidates.filter(row => !row.checkbox).length;
 
             if (state.dryRun) {
@@ -574,15 +524,14 @@
 
             if (!confirm(
                 `Prepare forwarding for ${candidates.length} message(s) from ` +
-                `“${state.folder}” (${FILTERS[state.filter].name}) to ${state.email}?`
+                `“${state.folder}” (${FILTERS[state.filter].name}) to ${state.email}?` +
+                (filterNote ? '\n\n' + filterNote : '') + '\n\n' +
+                candidates.slice(0, 10).map(r => '• ' + r.summary.slice(0, 80)).join('\n') +
+                (candidates.length > 10 ? `\n…and ${candidates.length - 10} more` : '')
             )) return;
 
-            // The synchronous confirmation does not allow interacting with Outlook.
-            // Recheck the source and rows without reopening the filter menu.
             verifyArmed();
-            verifySourceFolder(state.folder);
-            const active = activeFilter();
-            if (active) requireFilter(state.filter, active);
+            verifyView(state);
             const recognized = getRows();
             if (recognized.some(selected)) throw new Error('Clear existing Outlook selection first.');
             const currentRows = new Map(recognized.map(row => [row.key, row]));
@@ -668,10 +617,9 @@
         update();
         try {
             // Only unread-only batches can safely have their unread status restored.
-            if (p.filter === 'unread' && p.folderUrl === folderUrl() && !outlookFilterMenuOpen()) {
+            if (p.filter === 'unread' && p.folderUrl === folderUrl()) {
                 try {
-                    verifySourceFolder(p.folder);
-                    requireFilter(p.filter, activeFilter());
+                    if (!verifyView(p) && !p.unread) throw new Error('Original unread status is unknown.');
 
                     const rows = getRows().filter(selected);
                     const actual = rows.map(r => r.key).sort().join('|');
@@ -739,8 +687,7 @@
         update();
         try {
             readSettings();
-            await verifyView(state);
-            if (paused) return;
+            verifyView(state);
 
             state.armed = {
                 folderUrl: folderUrl(),
