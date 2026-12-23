@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Outlook Email Forwarder
 // @namespace    https://github.com/amallar428/Userscripts
-// @version      1.4.0
+// @version      1.4.1
 // @description  Forward Outlook messages in batches from a selected folder after one approval
 // @author       amallar428
 // @match        https://outlook.cloud.microsoft/*
@@ -601,14 +601,36 @@
 
     const SEND = /^Send(?:\s*\(Ctrl\+Enter\))?$/i;
 
+    // Includes a disabled button: Outlook disables Send until there is a recipient and while sending.
+    function sendButton() {
+        return query('button,[role="button"]').find(el => SEND.test(label(el)));
+    }
+
     function draftOpen() {
-        // Includes a disabled Send button, which Outlook can show while it is sending.
-        return query('button,[role="button"]').some(el => SEND.test(label(el)));
+        return !!sendButton();
+    }
+
+    function recipientField() {
+        return query('[contenteditable="true"][aria-label],input[aria-label]')
+            .find(el => /^to(?:$|[\s,:;])/i.test(norm(el.getAttribute('aria-label'))));
+    }
+
+    function messageBody() {
+        const named = query(MESSAGE_BODY)[0];
+        if (named) return named;
+        // Otherwise the body is the largest editor that isn't an address field.
+        const area = el => {
+            const box = el.getBoundingClientRect();
+            return box.width * box.height;
+        };
+        return query('[contenteditable="true"]')
+            .filter(el => !/^(?:to|cc|bcc|subject|add a subject|search)\b/i.test(norm(el.getAttribute('aria-label'))))
+            .sort((a, b) => area(b) - area(a))[0];
     }
 
     function readDraft() {
-        const send = buttons(SEND)[0];
-        const to = query('[contenteditable="true"][aria-label="To" i],input[aria-label="To" i]')[0];
+        const send = sendButton();
+        const to = recipientField();
         const subject = query('input[aria-label="Subject" i],input[aria-label="Add a subject" i],' +
             'input[placeholder="Add a subject" i]')[0] || null;
         return send && to ? { send, to, subject } : null;
@@ -741,15 +763,22 @@
                 }));
             }
         }
-        if (!await waitFor(() => readDraft() && query(MESSAGE_BODY).length, 75)) {
-            throw new Error(create ? 'The new draft didn’t open in this tab.' :
-                'Could not find Outlook’s New mail button. Show the Home ribbon, then retry.');
+        if (await waitFor(() => readDraft() && messageBody(), 75)) return;
+
+        const parts = { 'Send button': sendButton(), 'To field': recipientField(), 'message body': messageBody() };
+        const missing = Object.keys(parts).filter(name => !parts[name]);
+        if (missing.length && missing.length < 3) {
+            const editors = query('[contenteditable="true"]').map(el => el.getAttribute('aria-label') || 'unlabeled');
+            throw new Error(`A draft seems to be open, but its ${missing.join(' and ')} wasn’t recognized. ` +
+                `Editors seen: ${editors.join(' | ') || 'none'}.`);
         }
+        throw new Error('A new draft didn’t open in this tab' +
+            (create ? '.' : ', and Outlook’s New mail button wasn’t found.'));
     }
 
     // Returns whether Outlook accepted the drag over the draft.
     async function dropOnDraft({ source, data }) {
-        const body = query(MESSAGE_BODY)[0];
+        const body = messageBody();
         if (!body) throw new Error('Could not find the draft’s message body.');
         fireDrag(body, 'dragenter', data);
         let accepted = fireDrag(body, 'dragover', data);
@@ -757,7 +786,7 @@
 
         // Outlook can cover the draft with a “Drop messages here” target during a drag.
         const hint = query('div,span').filter(el => /^drop (?:messages?|items?|files?|emails?)\b.{0,30}$/i.test(label(el))).at(-1);
-        const target = hint || (body.isConnected ? body : query(MESSAGE_BODY)[0]);
+        const target = hint || (body.isConnected ? body : messageBody());
         if (!target) throw new Error('The draft closed while attaching messages.');
         if (hint) fireDrag(hint, 'dragenter', data);
         accepted = fireDrag(target, 'dragover', data) || accepted;
@@ -890,7 +919,7 @@
             checkpoint();
 
             const draft = readDraft();
-            if (!draft) throw new Error('The draft closed or its Send button is unavailable.');
+            if (!draft) throw new Error('The draft closed before it could be sent.');
             const recipients = draftRecipients();
             if (recipients.length !== 1 || recipients[0] !== state.email) {
                 throw new Error(`Could not confirm the recipient (found: ${recipients.join(', ') || 'none'}).`);
@@ -907,9 +936,12 @@
                 if (count > batch.length) log(`Outlook attached ${count} items, likely because of conversation threads.`);
             }
 
+            const send = await waitFor(() => buttons(SEND)[0], 25);
+            if (!send) throw new Error('Outlook’s Send button stayed disabled.');
+
             rememberBatch(batch);
             sendClicked = true;
-            draft.send.click();
+            send.click();
 
             // A click that leaves the draft open has not sent it.
             for (let attempt = 0, closed = 0; attempt < 150; attempt++) {
