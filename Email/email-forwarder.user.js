@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Outlook Email Forwarder
 // @namespace    https://github.com/amallar428/Userscripts
-// @version      1.2.1
+// @version      1.2.2
 // @description  Prepare batches of Outlook forwards from a selected folder and message filter
 // @author       amallar428
 // @match        https://outlook.cloud.microsoft/*
@@ -142,9 +142,75 @@
         return location.origin + location.pathname.replace(/\/$/, '');
     }
 
+    function matchesFolderLabel(text, name) {
+        const label = fold(text);
+        return label === name || label
+            .replace(/\s*[★☆]\s*$/, '')
+            .replace(/(?:\s*\([\d,.]+(?: unread)?\)|\s+[-–]\s+[\d,.]+(?: unread)?)$/, '') === name;
+    }
+
     function matchesFolder(el, name) {
-        const text = fold(label(el));
-        return text === name || text.replace(/\s*\(\d+\)$/, '') === name;
+        return [el.getAttribute('aria-label'), el.getAttribute('title'), el.innerText || el.textContent]
+            .some(text => matchesFolderLabel(text, name));
+    }
+
+    function messageListShowsFolder(name) {
+        const rows = '[role="option"],[role="row"],[role="listitem"],[data-message-id],[data-item-id]';
+        const header = 'h1,h2,[role="heading"],[data-folder-name],[title],div,span';
+        const notHeader = rows + ',nav,[role="navigation"],[role="tree"],[role="treeitem"],[role="dialog"]';
+        for (const list of query('#MailList,[role="listbox"][aria-label^="Message list" i]')) {
+            const listLabel = norm(list.getAttribute('aria-label')).match(/^message list\s*[:,–-]\s*(.+)$/i);
+            if (listLabel && matchesFolderLabel(listLabel[1], name)) return true;
+
+            const firstRow = [...list.querySelectorAll('[role="columnheader"],' + rows)].find(visible);
+            // Some layouts render the title above the list, as plain text with a favorite star.
+            const preceding = list.previousElementSibling;
+            const roots = [list];
+            if (preceding && !preceding.matches(rows) && !preceding.querySelector(rows)) {
+                roots.push(preceding);
+            }
+            for (const root of roots) {
+                for (const el of [root, ...root.querySelectorAll(header)]) {
+                    if (root === list) {
+                        if (!firstRow) break;
+                        if (el === firstRow || !(el.compareDocumentPosition(firstRow) & Node.DOCUMENT_POSITION_FOLLOWING)) break;
+                        if (el.contains(firstRow)) continue;
+                    }
+                    if (el.closest(notHeader) ||
+                        !(fold(el.getAttribute('data-folder-name')) === name || matchesFolder(el, name)) ||
+                        !visible(el)) continue;
+                    if (root === list) return true;
+
+                    // A previous sibling beside the list could be the folder pane, not its title.
+                    const titleRect = el.getBoundingClientRect();
+                    const listRect = list.getBoundingClientRect();
+                    if (titleRect.bottom <= listRect.top + 2 &&
+                        titleRect.left < listRect.right && titleRect.right > listRect.left) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    function verifySourceFolder(folder) {
+        const name = fold(folder);
+        const selected = [...new Set(query('[role="treeitem"][aria-selected="true"],' +
+            '[data-folder-name][aria-selected="true"],[aria-current="page"],[aria-current="true"]')
+            .map(el => el.closest('[role="treeitem"],[data-folder-name]')).filter(Boolean))];
+        const selectedNames = selected.map(el => norm(el.getAttribute('data-folder-name'))).filter(Boolean);
+        if (selectedNames.length) {
+            if (selectedNames.every(label => fold(label) === name)) return;
+            throw new Error(`Outlook’s selected folder is “${[...new Set(selectedNames)].join('”, “')}”, not “${folder}”.`);
+        }
+
+        if (selected.length && selected.every(el => matchesFolder(el, name))) return;
+        if (messageListShowsFolder(name)) return;
+        if (!selected.length && query('h1,h2,[role="heading"]')
+            .some(el => !el.closest('nav,[role="navigation"],[role="dialog"],[role="option"],' +
+                '[role="row"],[role="listitem"],#ReadingPane,[aria-label="Reading pane" i]') &&
+                matchesFolder(el, name))) return;
+
+        throw new Error(`Could not verify “${folder}”. Expand Outlook’s folder pane and select the folder, then click Arm Folder.`);
     }
 
     function activeFilter() {
@@ -170,15 +236,7 @@
     }
 
     function verifyView(settings) {
-        const selectedFolders = query('[role="treeitem"][aria-selected="true"],' +
-            '[aria-current="page"],[aria-current="true"]').filter(el =>
-            el.closest('[role="treeitem"],[role="tree"]'));
-        const folderLabels = selectedFolders.length ? selectedFolders :
-            query('[aria-current="page"],[aria-current="true"],h1,h2,[role="heading"]')
-                .filter(el => !el.closest('nav,[role="navigation"],[role="dialog"],[role="option"],[role="listitem"]'));
-        if (!folderLabels.some(el => matchesFolder(el, fold(settings.folder)))) {
-            throw new Error(`Open the “${settings.folder}” folder in Outlook first.`);
-        }
+        verifySourceFolder(settings.folder);
 
         const active = activeFilter();
         if (active !== settings.filter) {
