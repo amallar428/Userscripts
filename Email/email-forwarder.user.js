@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Outlook Email Forwarder
 // @namespace    https://github.com/amallar428/Userscripts
-// @version      1.3.0
+// @version      1.4.0
 // @description  Forward Outlook messages in batches from a selected folder after one approval
 // @author       amallar428
 // @match        https://outlook.cloud.microsoft/*
@@ -125,11 +125,12 @@
     }
 
     function label(el) {
-        return norm(
+        // Outlook's icon font adds private-use characters to the text of menu items and buttons.
+        return norm((
             el.getAttribute('aria-label') ||
             el.getAttribute('title') ||
-            el.textContent
-        );
+            el.textContent || ''
+        ).replace(/[\uE000-\uF8FF]/g, ''));
     }
 
     function buttons(pattern, root = document) {
@@ -631,7 +632,7 @@
         return [];
     }
 
-    function draftAttachmentCount() {
+    function draftAttachmentCount(subjects = []) {
         const lists = query('[role="listbox"],[role="list"],[role="group"]').filter(el =>
             /attachment/i.test(el.getAttribute('aria-label')) && !el.closest('[aria-label="Email message" i]'));
         const counts = lists.map(el => query('[role="option"],[role="listitem"]', el).length);
@@ -639,7 +640,16 @@
             if (el.closest('[aria-label="Email message" i],[aria-label^="Message list" i]')) continue;
             counts.push(Number(label(el).match(/\b(\d+) attachments?\b/i)?.[1] || 0));
         }
-        return Math.max(0, ...counts);
+
+        // Attached messages are named after their subjects, which identifies unlabeled tiles.
+        const names = query('div,span').filter(el => !el.children.length &&
+            !el.closest('[aria-label^="Message list" i],#MailList,[role="tree"],' + MESSAGE_BODY))
+            .map(el => norm(el.textContent).replace(/\.(?:eml|msg)$/i, ''));
+        let named = 0;
+        for (const subject of new Set(subjects)) {
+            named += Math.min(subjects.filter(s => s === subject).length, names.filter(n => n === subject).length);
+        }
+        return Math.max(0, named, ...counts);
     }
 
     async function setSubject(text) {
@@ -669,9 +679,97 @@
         await waitFor(() => draftRecipients().length, 15);
     }
 
+    const MESSAGE_BODY = '[contenteditable="true"][aria-label^="Message body" i],[role="textbox"][aria-label^="Message body" i]';
+
+    function fireDrag(target, type, dataTransfer) {
+        const box = target.getBoundingClientRect();
+        const event = new DragEvent(type, {
+            bubbles: true, cancelable: true, composed: true, dataTransfer,
+            clientX: box.left + box.width / 2, clientY: box.top + box.height / 2
+        });
+        target.dispatchEvent(event);
+        return event.defaultPrevented;
+    }
+
+    // Outlook has no forward command for several messages, so this starts the same drag a user
+    // would. Its data lists the message ids, so it stays valid after a draft replaces the list.
+    async function pickUpSelection(keys) {
+        const row = getRows().find(r => keys.has(r.key) && selected(r));
+        if (!row) throw new Error('The selected messages are no longer visible.');
+
+        const sources = new Set([row.element.closest('[draggable="true"]'), row.element,
+            ...row.element.querySelectorAll('[draggable="true"]')].filter(Boolean));
+        const seen = new Set();
+        for (const source of sources) {
+            const data = new DataTransfer();
+            fireDrag(source, 'dragstart', data);
+            await sleep(100);
+
+            for (const type of data.types) seen.add(type);
+            const type = [...data.types].find(name => /maillist/i.test(name));
+            if (!type) {
+                fireDrag(source, 'dragend', data);
+                continue;
+            }
+            let details = {};
+            try {
+                details = JSON.parse(data.getData(type)) || {};
+            } catch (_) {
+                // The attachment count is still checked before sending.
+            }
+            const count = (details.rowKeys || details.latestItemIds || details.itemIds)?.length;
+            if (count !== undefined && count !== keys.size) {
+                fireDrag(source, 'dragend', data);
+                throw new Error(`Outlook’s drag contained ${count} message(s) instead of ${keys.size}.`);
+            }
+            return { source, data, subjects: (details.subjects || []).map(norm).filter(Boolean) };
+        }
+        throw new Error('Outlook didn’t start dragging the selected messages' +
+            (seen.size ? ` (drag data: ${[...seen].join(', ')}).` : '.'));
+    }
+
+    async function openNewDraft() {
+        const create = buttons(/^new (?:e-?mail|mail|message)$/i)[0];
+        if (create) {
+            create.click();
+        } else {
+            // “N” is Outlook’s keyboard shortcut for a new message.
+            const target = getRows()[0]?.element || document.body;
+            for (const type of ['keydown', 'keypress', 'keyup']) {
+                target.dispatchEvent(new KeyboardEvent(type, {
+                    key: 'n', code: 'KeyN', keyCode: 78, which: 78, bubbles: true, cancelable: true
+                }));
+            }
+        }
+        if (!await waitFor(() => readDraft() && query(MESSAGE_BODY).length, 75)) {
+            throw new Error(create ? 'The new draft didn’t open in this tab.' :
+                'Could not find Outlook’s New mail button. Show the Home ribbon, then retry.');
+        }
+    }
+
+    // Returns whether Outlook accepted the drag over the draft.
+    async function dropOnDraft({ source, data }) {
+        const body = query(MESSAGE_BODY)[0];
+        if (!body) throw new Error('Could not find the draft’s message body.');
+        fireDrag(body, 'dragenter', data);
+        let accepted = fireDrag(body, 'dragover', data);
+        await sleep(400);
+
+        // Outlook can cover the draft with a “Drop messages here” target during a drag.
+        const hint = query('div,span').filter(el => /^drop (?:messages?|items?|files?|emails?)\b.{0,30}$/i.test(label(el))).at(-1);
+        const target = hint || (body.isConnected ? body : query(MESSAGE_BODY)[0]);
+        if (!target) throw new Error('The draft closed while attaching messages.');
+        if (hint) fireDrag(hint, 'dragenter', data);
+        accepted = fireDrag(target, 'dragover', data) || accepted;
+        await sleep(100);
+        // Dropping only once avoids attaching the batch twice.
+        accepted = fireDrag(target, 'drop', data) || accepted;
+        fireDrag(source.isConnected ? source : document.body, 'dragend', data);
+        return accepted;
+    }
+
     async function openForward(keys) {
-        const wanted = state.mode === 'attachments' ? /^forward as (?:an )?attachments?$/i : /^forward$/i;
-        const action = () => buttons(wanted).find(el => !el.closest('[role="option"]'));
+        const action = () => buttons(/^forward$/i).find(el => !el.closest('[role="option"]'));
         const row = getRows().find(r => keys.has(r.key) && selected(r));
         if (!row) throw new Error('The selected messages are no longer visible.');
 
@@ -695,7 +793,7 @@
             const items = query('[role="menuitem"]');
             const seen = items.map(label).filter(Boolean).slice(0, 30).join(', ');
             items[0]?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-            throw new Error(`Outlook didn’t offer “Forward${state.mode === 'attachments' ? ' as attachment' : ''}”. ` +
+            throw new Error('Outlook didn’t offer “Forward”. ' +
                 (seen ? `Its menu showed: ${seen}.` : 'Its right-click menu didn’t open.'));
         }
         command.click();
@@ -767,15 +865,26 @@
             await sleep(500);
             verifySelection(keys);
 
-            await openForward(keys);
-            if (!await waitFor(readDraft, 75)) throw new Error('The forwarding draft didn’t open in this tab.');
-
             const attachments = state.mode === 'attachments';
+            let subjects = [];
+            let accepted = true;
+            if (attachments) {
+                const drag = await pickUpSelection(keys);
+                subjects = drag.subjects;
+                await openNewDraft();
+                accepted = await dropOnDraft(drag);
+            } else {
+                await openForward(keys);
+                if (!await waitFor(readDraft, 75)) throw new Error('The forwarding draft didn’t open in this tab.');
+            }
+
             const subject = subjectFor(number, total, batch.length);
             if (attachments) await setSubject(subject);
             await setRecipient(state.email);
             if (attachments) {
-                await waitFor(() => draftAttachmentCount() >= batch.length && !query('[role="progressbar"]').length, 300);
+                // A drop Outlook ignored won't produce attachments later, so don't wait a full minute for it.
+                await waitFor(() => draftAttachmentCount(subjects) >= batch.length &&
+                    !query('[role="progressbar"]').length, accepted ? 300 : 50);
                 await sleep(500);
             }
             checkpoint();
@@ -788,9 +897,12 @@
             }
             if (attachments) {
                 if (norm(draft.subject?.value) !== subject) throw new Error('Could not confirm the subject line.');
-                const count = draftAttachmentCount();
+                const count = draftAttachmentCount(subjects);
                 if (count < batch.length) {
-                    throw new Error(`Could only confirm ${count} of ${batch.length} attachments.`);
+                    const seen = [...new Set(query('[aria-label*="attach" i]').map(label))].slice(0, 8).join(' | ');
+                    throw new Error(`Could only confirm ${count} of ${batch.length} attachments. ` +
+                        (accepted ? 'Outlook accepted the drop.' : 'Outlook ignored the drop.') +
+                        (seen ? ` Attachment labels seen: ${seen}.` : ''));
                 }
                 if (count > batch.length) log(`Outlook attached ${count} items, likely because of conversation threads.`);
             }
