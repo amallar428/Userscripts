@@ -1,19 +1,13 @@
-// @namespace    https://github.com/amallar428/Userscripts
-// @author       amallar428
-// @updateURL    https://raw.githubusercontent.com/amallar428/Userscripts/main/Email/email-forwarder.user.js
-// @downloadURL  https://raw.githubusercontent.com/amallar428/Userscripts/main/Email/email-forwarder.user.js
-
-
 // ==UserScript==
 // @name         Outlook Email Forwarder
 // @namespace    https://github.com/amallar428/Userscripts
-// @version      1.2.0
+// @version      1.2.1
 // @description  Prepare batches of Outlook forwards from a selected folder and message filter
 // @author       amallar428
-// @match        https://outlook.cloud.microsoft/mail/*
-// @match        https://outlook.office.com/mail/*
-// @match        https://outlook.office365.com/mail/*
-// @match        https://outlook.live.com/mail/*
+// @match        https://outlook.cloud.microsoft/*
+// @match        https://outlook.office.com/*
+// @match        https://outlook.office365.com/*
+// @match        https://outlook.live.com/*
 // @updateURL    https://raw.githubusercontent.com/amallar428/Userscripts/main/Email/email-forwarder.user.js
 // @downloadURL  https://raw.githubusercontent.com/amallar428/Userscripts/main/Email/email-forwarder.user.js
 // @grant        GM_getValue
@@ -22,7 +16,7 @@
 // @noframes
 // ==/UserScript==
 
- (() => {
+(() => {
     'use strict';
 
     const KEY = 'dormspam-copy-forwarder-v1';
@@ -54,8 +48,7 @@
         mode: 'auto',
         armed: null,
         forwarded: {},
-        pending: null,
-        ...GM_getValue(KEY, {})
+        pending: null
     };
 
     let running = false;
@@ -556,6 +549,7 @@
     }
 
     const panel = document.createElement('div');
+    panel.id = 'outlook-email-forwarder-panel';
 
     panel.style.cssText = `
         position: fixed;
@@ -577,94 +571,67 @@
         text-align: left;
     `;
 
+    // Building nodes directly also works on pages that restrict HTML string insertion.
+    const controls = new Map();
+    const $ = id => controls.get(id);
     const fieldStyle = 'display:block;width:100%;margin:4px 0 0;padding:6px;box-sizing:border-box';
-    panel.innerHTML = `
-        <div style="display:flex;justify-content:space-between">
-            <strong style="font-size:17px">
-                Outlook Email Forwarder
-            </strong>
-            <button id="collapse">Hide</button>
-        </div>
+    const buttonRow = 'display:flex;gap:5px;flex-wrap:wrap';
 
-        <div id="body">
+    function element(tag, style = '', ...children) {
+        const el = document.createElement(tag);
+        if (style) el.style.cssText = style;
+        if (children.length) el.append(...children);
+        return el;
+    }
 
-            <p>Open your source folder and select the same message filter in Outlook.</p>
+    function control(id, el, props = {}) {
+        Object.assign(el, props, { id: panel.id + '-' + id });
+        controls.set(id, el);
+        return el;
+    }
 
-            <p>
-                <label for="folder">Source folder</label>
-                <input id="folder" type="text" style="${fieldStyle}">
-            </p>
+    function field(tag, label, input) {
+        const caption = element('label', '', label);
+        caption.htmlFor = input.id;
+        return element(tag, '', caption, input);
+    }
 
-            <p>
-                <label for="email">Destination email (Gmail)</label>
-                <input id="email" type="email"
-                    placeholder="you@gmail.com" style="${fieldStyle}">
-            </p>
+    const input = (id, props) => control(id, element('input', fieldStyle), props);
+    const dropdown = (id, options) => control(id, element('select', fieldStyle,
+        ...options.map(([value, name]) => Object.assign(element('option', '', name), { value }))));
+    const button = (id, name) => control(id, element('button', '', name), { type: 'button' });
 
-            <p>
-                <label for="filter">Message filter</label>
-                <select id="filter" style="${fieldStyle}">
-                    ${Object.entries(FILTERS).map(([key, filter]) =>
-                        `<option value="${key}">${filter.name}</option>`).join('')}
-                </select>
-            </p>
-
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
-                <div>
-                    <label for="batch">Batch size</label>
-                    <input id="batch" type="number" min="1" max="50" style="${fieldStyle}">
-                </div>
-                <div>
-                    <label for="delay">Delay (seconds)</label>
-                    <input id="delay" type="number" min="3" style="${fieldStyle}">
-                </div>
-            </div>
-
-            <p>
-                <label for="mode">Forwarding mode</label>
-                <select id="mode" style="${fieldStyle}">
-                    <option value="auto">Automatic / individual fallback</option>
-                    <option value="attachments">Attachments</option>
-                    <option value="individual">Individual</option>
-                </select>
-            </p>
-
-            <p>
-                <label>
-                    <input id="dry" type="checkbox">
-                    Dry run
-                </label>
-            </p>
-
-            <div style="display:flex;gap:5px;flex-wrap:wrap">
-                <button id="arm">Arm Folder</button>
-                <button id="start">Start / Resume</button>
-                <button id="pause">Pause</button>
-            </div>
-
-            <p id="status" style="font-weight:bold"></p>
-
-            <div style="display:flex;gap:5px">
-                <button id="sent">Record Sent</button>
-                <button id="release">Release Unsent</button>
-            </div>
-
-            <pre id="pending"
-                style="white-space:pre-wrap;max-height:100px;overflow:auto">
-            </pre>
-
-            <pre id="log"
-                style="white-space:pre-wrap;max-height:180px;
-                overflow:auto;background:#f1f3f5;padding:8px">
-Ready.
-            </pre>
-
-        </div>
-    `;
-
-    document.body.appendChild(panel);
-
-    const $ = id => panel.querySelector('#' + id);
+    panel.append(
+        element('div', 'display:flex;justify-content:space-between',
+            element('strong', 'font-size:17px', 'Outlook Email Forwarder'),
+            button('collapse', 'Hide')),
+        control('body', element('div', '',
+            element('p', '', 'Open your source folder and select the same message filter in Outlook.'),
+            field('p', 'Source folder', input('folder', { type: 'text' })),
+            field('p', 'Destination email (Gmail)',
+                input('email', { type: 'email', placeholder: 'you@gmail.com' })),
+            field('p', 'Message filter', dropdown('filter',
+                Object.entries(FILTERS).map(([key, filter]) => [key, filter.name]))),
+            element('div', 'display:grid;grid-template-columns:1fr 1fr;gap:8px',
+                field('div', 'Batch size', input('batch', { type: 'number', min: '1', max: '50' })),
+                field('div', 'Delay (seconds)', input('delay', { type: 'number', min: '3' }))),
+            field('p', 'Forwarding mode', dropdown('mode', [
+                ['auto', 'Automatic / individual fallback'],
+                ['attachments', 'Attachments'],
+                ['individual', 'Individual']
+            ])),
+            element('p', '', element('label', '',
+                control('dry', element('input'), { type: 'checkbox' }), ' Dry run')),
+            element('div', buttonRow,
+                button('arm', 'Arm Folder'), button('start', 'Start / Resume'), button('pause', 'Pause')),
+            control('status', element('p', 'font-weight:bold')),
+            element('div', buttonRow,
+                button('sent', 'Record Sent'), button('release', 'Release Unsent')),
+            control('pending', element('pre', 'white-space:pre-wrap;max-height:100px;overflow:auto')),
+            control('log', element('pre',
+                'white-space:pre-wrap;max-height:180px;overflow:auto;background:#f1f3f5;padding:8px',
+                'Ready.'))))
+    );
 
     function update() {
         const source = state.pending || state.armed;
@@ -692,15 +659,6 @@ Ready.
         }
     }
 
-    migrateLegacyState();
-    $('folder').value = state.folder;
-    $('filter').value = state.filter;
-    $('email').value = state.email;
-    $('batch').value = state.batchSize;
-    $('delay').value = state.delay;
-    $('mode').value = state.mode;
-    $('dry').checked = state.dryRun;
-
     $('arm').onclick = arm;
     $('start').onclick = run;
     $('sent').onclick = recordSent;
@@ -718,6 +676,45 @@ Ready.
             $('body').hidden ? 'Show' : 'Hide';
     };
 
-    update();
+    function initializePanel() {
+        try {
+            Object.assign(state, GM_getValue(KEY, {}));
+            migrateLegacyState();
+            $('folder').value = state.folder;
+            $('filter').value = state.filter;
+            $('email').value = state.email;
+            $('batch').value = state.batchSize;
+            $('delay').value = state.delay;
+            $('mode').value = state.mode;
+            $('dry').checked = state.dryRun;
+            update();
+        } catch (error) {
+            // Keep the panel visible but do not allow work without saved history.
+            for (const el of controls.values()) {
+                if (el !== $('collapse') && 'disabled' in el) el.disabled = true;
+            }
+            $('status').textContent = 'Could not load saved settings from the userscript manager.';
+            console.error('[Outlook Email Forwarder] Startup failed:', error);
+        }
+    }
+
+    let initialized = false;
+    function syncPanel() {
+        if (!/^\/(?:mail|owa)(?:\/|$)/i.test(location.pathname)) {
+            if (panel.parentNode) panel.remove();
+            return;
+        }
+        if (!document.body || panel.parentNode === document.body) return;
+
+        if (!initialized) {
+            initialized = true;
+            initializePanel();
+        }
+        document.body.appendChild(panel);
+    }
+
+    // Outlook switches between apps without a full reload and can replace the body.
+    syncPanel();
+    setInterval(syncPanel, 1000);
 
 })();
