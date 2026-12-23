@@ -4,20 +4,23 @@
 // @downloadURL  https://raw.githubusercontent.com/amallar428/Userscripts/main/Email/email-forwarder.user.js
 
 
- // ==UserScript==
- // @name         Dormspam Unread Forwarder
- // @namespace    local.dormspam
- // @version      1.0.1
- // @description  Forward unread emails in batches
- // @match        https://outlook.office.com/*
- // @match        https://outlook.office365.com/*
- // @match        https://outlook.live.com/*
- // @match        https://outlook.cloud.microsoft/*
- // @grant        GM_getValue
- // @grant        GM_setValue
- // @run-at       document-idle
- // @noframes
- // ==/UserScript==
+// ==UserScript==
+// @name         Outlook Email Forwarder
+// @namespace    https://github.com/amallar428/Userscripts
+// @version      1.2.0
+// @description  Prepare batches of Outlook forwards from a selected folder and message filter
+// @author       amallar428
+// @match        https://outlook.cloud.microsoft/mail/*
+// @match        https://outlook.office.com/mail/*
+// @match        https://outlook.office365.com/mail/*
+// @match        https://outlook.live.com/mail/*
+// @updateURL    https://raw.githubusercontent.com/amallar428/Userscripts/main/Email/email-forwarder.user.js
+// @downloadURL  https://raw.githubusercontent.com/amallar428/Userscripts/main/Email/email-forwarder.user.js
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @run-at       document-idle
+// @noframes
+// ==/UserScript==
 
  (() => {
     'use strict';
@@ -25,14 +28,27 @@
     const KEY = 'dormspam-copy-forwarder-v1';
     const sleep = ms => new Promise(r => setTimeout(r, ms));
     const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
+    const fold = s => norm(s).toLowerCase();
+    const DEFAULT_FOLDER = 'Dormspam';
+    const FILTERS = {
+        unread: { name: 'Unread only', labels: ['unread', 'unread only'] },
+        all: { name: 'All messages', labels: ['all', 'all messages'] },
+        flagged: { name: 'Flagged', labels: ['flagged'] },
+        toMe: { name: 'To me', labels: ['to me'] },
+        attachments: { name: 'Has attachments', labels: ['has files', 'has attachments', 'with attachments'] },
+        mentions: { name: 'Mentions me', labels: ['mentions me', '@mentions me', '@mentions'] },
+        calendar: { name: 'Has calendar invites', labels: ['has calendar invites', 'has calendar invitations'] }
+    };
 
-    let state = {
+    const state = {
+        folder: DEFAULT_FOLDER,
+        filter: 'unread',
         email: '',
         batchSize: 10,
         delay: 5,
         dryRun: true,
         mode: 'auto',
-        scope: null,
+        armed: null,
         forwarded: {},
         pending: null,
         ...GM_getValue(KEY, {})
@@ -43,6 +59,48 @@
 
     function save() {
         GM_setValue(KEY, state);
+    }
+
+    function legacyScope(scope) {
+        const separator = typeof scope === 'string' ? scope.lastIndexOf('|') : -1;
+        if (separator < 0) return null;
+
+        return {
+            folderUrl: scope.slice(0, separator),
+            folder: DEFAULT_FOLDER,
+            filter: 'unread',
+            email: scope.slice(separator + 1)
+        };
+    }
+
+    function migrateLegacyState() {
+        let changed = false;
+        for (const [scope, entries] of Object.entries(state.forwarded)) {
+            const legacy = legacyScope(scope);
+            if (!legacy) continue;
+
+            const history = state.forwarded[legacy.folderUrl] ||= {};
+            for (const [key, sentAt] of Object.entries(entries)) {
+                history[key] = Math.max(history[key] || 0, sentAt);
+            }
+            delete state.forwarded[scope];
+            changed = true;
+        }
+
+        if (Object.hasOwn(state, 'scope')) {
+            state.armed ||= legacyScope(state.scope);
+            delete state.scope;
+            changed = true;
+        }
+
+        const pending = state.pending && legacyScope(state.pending.scope);
+        if (pending) {
+            Object.assign(state.pending, pending);
+            delete state.pending.scope;
+            changed = true;
+        }
+
+        if (changed) save();
     }
 
     function hash(s) {
@@ -83,39 +141,61 @@
         );
     }
 
-    function scope() {
-        return location.origin +
-            location.pathname.replace(/\/$/, '') +
-            '|' + state.email.toLowerCase();
+    function folderUrl() {
+        return location.origin + location.pathname.replace(/\/$/, '');
     }
 
-    function verifyFolder() {
-        const folder = query(
-            '[aria-current="page"],' +
-            '[aria-current="true"],' +
-            '[role="treeitem"][aria-selected="true"],' +
-            'h1,h2,[role="heading"]'
-        ).some(el =>
-            /^Dormspam(?:\s*\(\d+\))?$/i.test(label(el))
-        );
+    function matchesFolder(el, name) {
+        const text = fold(label(el));
+        return text === name || text.replace(/\s*\(\d+\)$/, '') === name;
+    }
 
-        const unread = query(
-            'button,[role="button"],[role="combobox"]'
-        ).some(el =>
-            /^(Unread|Filter:\s*Unread|Filter by:\s*Unread|Filter,\s*Unread)$/i
-                .test(label(el))
-        );
+    function activeFilter() {
+        const explicit = new Set();
+        const plain = new Set();
+        const checkedMenuItems = '[role="menuitemradio"][aria-checked="true"]';
+        for (const el of query('button,[role="button"],[role="combobox"],' + checkedMenuItems)) {
+            if (el.closest('nav,[role="navigation"],[role="tree"],[role="dialog"],' +
+                '[role="option"],[role="row"],[role="listitem"],[data-message-id],[data-item-id]')) continue;
+            if (el.closest('[role="menu"]') && !el.matches(checkedMenuItems)) continue;
 
-        if (!folder || !unread) {
-            throw new Error(
-                'Open Dormspam and apply the Unread filter first.'
-            );
+            for (const text of [el.getAttribute('aria-label'), el.getAttribute('title'), el.textContent].map(fold)) {
+                const prefixed = text.match(/^filter(?: by)?\s*[:,–-]\s*(.+)$/) ||
+                    text.match(/^filter(?: by)?\s*\((.+)\)$/);
+                const name = prefixed ? norm(prefixed[1]) : text;
+                const match = Object.keys(FILTERS).find(key => FILTERS[key].labels.includes(name));
+                if (match) (prefixed || el.matches(checkedMenuItems) ? explicit : plain).add(match);
+            }
         }
 
-        if (state.scope !== scope()) {
-            throw new Error(
-                'Folder or destination changed. Click Arm Folder.'
-            );
+        const matches = explicit.size ? explicit : plain;
+        return matches.size === 1 ? [...matches][0] : null;
+    }
+
+    function verifyView(settings) {
+        const selectedFolders = query('[role="treeitem"][aria-selected="true"],' +
+            '[aria-current="page"],[aria-current="true"]').filter(el =>
+            el.closest('[role="treeitem"],[role="tree"],nav,[role="navigation"]'));
+        const folderLabels = selectedFolders.length ? selectedFolders :
+            query('h1,h2,[role="heading"]').filter(el => !el.closest('[role="dialog"],[role="option"],[role="listitem"]'));
+        if (!folderLabels.some(el => matchesFolder(el, fold(settings.folder)))) {
+            throw new Error(`Open the “${settings.folder}” folder in Outlook first.`);
+        }
+
+        const active = activeFilter();
+        if (active !== settings.filter) {
+            const detail = active ? `Outlook currently shows “${FILTERS[active].name}”.` :
+                'The active Outlook filter could not be verified.';
+            throw new Error(`Select “${FILTERS[settings.filter].name}” in Outlook’s Filter menu. ${detail}`);
+        }
+    }
+
+    function verifyArmed() {
+        const armed = state.armed;
+        if (!armed || armed.folderUrl !== folderUrl() ||
+            fold(armed.folder) !== fold(state.folder) ||
+            armed.email !== state.email || armed.filter !== state.filter) {
+            throw new Error('Folder, destination, or filter changed. Click Arm Folder.');
         }
     }
 
@@ -199,6 +279,10 @@
             }
         }
 
+        verifySelection(rows);
+    }
+
+    function verifySelection(rows) {
         const actual = getRows()
             .filter(selected)
             .map(r => r.key)
@@ -217,8 +301,7 @@
 
     function rememberBatch(rows) {
         state.pending = {
-            scope: state.scope,
-            email: state.email,
+            ...state.armed,
             keys: rows.map(r => r.key),
             summaries: rows.map(r => r.summary),
             created: new Date().toISOString()
@@ -238,12 +321,18 @@
     }
 
     function readSettings() {
+        const folder = norm($('folder').value);
+        const filter = $('filter').value;
         const email = norm($('email').value).toLowerCase();
 
+        if (!folder) throw new Error('Enter the Outlook folder name.');
+        if (!Object.hasOwn(FILTERS, filter)) throw new Error('Choose a message filter.');
         if (!/^[a-z0-9][a-z0-9._+-]*@gmail\.com$/i.test(email)) {
             throw new Error('Enter a valid Gmail address.');
         }
 
+        state.folder = folder;
+        state.filter = filter;
         state.email = email;
         state.batchSize = Math.max(
             1, Math.min(50, Math.floor(Number($('batch').value) || 10))
@@ -264,13 +353,14 @@
 
         try {
             readSettings();
-            verifyFolder();
+            verifyArmed();
+            verifyView(state);
 
             if (buttons(/^Send(?:\s*\(Ctrl\+Enter\))?$/i).length) {
                 throw new Error('Close existing email drafts first.');
             }
 
-            const done = state.forwarded[state.scope] || {};
+            const done = state.forwarded[state.armed.folderUrl] || {};
 
             let candidates = getRows().filter(r => !done[r.key]);
 
@@ -293,16 +383,19 @@
             }
 
             if (!confirm(
-                'Prepare forwarding for ' +
-                candidates.length + ' Dormspam message(s) to ' +
-                state.email + '?'
+                `Prepare forwarding for ${candidates.length} message(s) from ` +
+                `“${state.folder}” (${FILTERS[state.filter].name}) to ${state.email}?`
             )) return;
 
+            verifyArmed();
+            verifyView(state);
             rememberBatch(candidates);
             selectRows(candidates);
 
             await sleep(500);
             if (paused) return;
+            verifyArmed();
+            verifySelection(candidates);
 
             const attachmentAction =
                 buttons(/^Forward as attachments?$/i);
@@ -332,6 +425,8 @@
 
                 await sleep(400);
                 if (paused) return;
+                verifyArmed();
+                verifySelection(candidates);
 
                 const forward = buttons(/^Forward$/i);
 
@@ -365,35 +460,33 @@
 
         const p = state.pending;
 
-        // Best-effort unread preservation.
-        // Only modify status if the source selection is still exact.
-        try {
-            verifyFolder();
+        // Only unread-only batches can safely have their unread status restored.
+        if (p.filter === 'unread' && p.folderUrl === folderUrl()) {
+            try {
+                verifyView(p);
 
-            const rows = getRows().filter(selected);
-            const actual = rows.map(r => r.key).sort().join('|');
-            const expected = p.keys.slice().sort().join('|');
+                const rows = getRows().filter(selected);
+                const actual = rows.map(r => r.key).sort().join('|');
+                const expected = p.keys.slice().sort().join('|');
 
-            const markUnread = buttons(/^Mark as unread$/i);
+                const markUnread = buttons(/^Mark as unread$/i);
 
-            if (
-                actual === expected &&
-                markUnread.length === 1 &&
-                !buttons(/^Send$/i).length
-            ) {
-                markUnread[0].click();
-                log('Requested restoration of unread status.');
+                if (
+                    actual === expected &&
+                    markUnread.length === 1 &&
+                    !buttons(/^Send(?:\s*\(Ctrl\+Enter\))?$/i).length
+                ) {
+                    markUnread[0].click();
+                    log('Requested restoration of unread status.');
+                }
+            } catch (_) {
+                // Leave uncertain source messages untouched.
             }
-        } catch (_) {
-            // Leave uncertain source messages untouched.
         }
 
-        if (!state.forwarded[p.scope]) {
-            state.forwarded[p.scope] = {};
-        }
-
+        const history = state.forwarded[p.folderUrl] ||= {};
         for (const key of p.keys) {
-            state.forwarded[p.scope][key] = Date.now();
+            history[key] = Date.now();
         }
 
         state.pending = null;
@@ -431,27 +524,25 @@
     }
 
     function arm() {
+        if (running) return;
         try {
             if (state.pending) {
                 throw new Error('Resolve pending batch first.');
             }
 
             readSettings();
+            verifyView(state);
 
-            const previous = state.scope;
-            state.scope = scope();
-
-            try {
-                verifyFolder();
-            } catch (e) {
-                state.scope = previous;
-                save();
-                throw e;
-            }
+            state.armed = {
+                folderUrl: folderUrl(),
+                folder: state.folder,
+                filter: state.filter,
+                email: state.email
+            };
 
             save();
             update();
-            log('Dormspam folder and Gmail address armed.');
+            log(`Armed “${state.folder}” (${FILTERS[state.filter].name}) for ${state.email}.`);
 
         } catch (e) {
             log(e.message);
@@ -465,7 +556,9 @@
         bottom: 20px;
         right: 20px;
         z-index: 2147483647;
-        width: 340px;
+        width: 380px;
+        max-width: calc(100vw - 40px);
+        box-sizing: border-box;
         max-height: 85vh;
         overflow: auto;
         background: #ffffff;
@@ -478,40 +571,57 @@
         text-align: left;
     `;
 
+    const fieldStyle = 'display:block;width:100%;margin:4px 0 0;padding:6px;box-sizing:border-box';
     panel.innerHTML = `
         <div style="display:flex;justify-content:space-between">
             <strong style="font-size:17px">
-                Dormspam Forwarder
+                Outlook Email Forwarder
             </strong>
             <button id="collapse">Hide</button>
         </div>
 
         <div id="body">
 
-            <p>Open Dormspam and apply the Unread filter.</p>
-
-            <label>Destination Gmail</label>
-            <input id="email" type="email"
-                placeholder="you@gmail.com"
-                style="width:100%;box-sizing:border-box">
+            <p>Open your source folder and select the same message filter in Outlook.</p>
 
             <p>
-                <label>Batch size</label>
-                <input id="batch" type="number"
-                    min="1" max="50" style="width:55px">
-
-                <label>Delay (s)</label>
-                <input id="delay" type="number"
-                    min="3" style="width:55px">
+                <label for="folder">Source folder</label>
+                <input id="folder" type="text" style="${fieldStyle}">
             </p>
 
-            <label>Forwarding mode</label>
+            <p>
+                <label for="email">Destination email (Gmail)</label>
+                <input id="email" type="email"
+                    placeholder="you@gmail.com" style="${fieldStyle}">
+            </p>
 
-            <select id="mode" style="width:100%">
-                <option value="auto">Auto / individual fallback</option>
-                <option value="attachments">Attachments</option>
-                <option value="individual">Individual</option>
-            </select>
+            <p>
+                <label for="filter">Message filter</label>
+                <select id="filter" style="${fieldStyle}">
+                    ${Object.entries(FILTERS).map(([key, filter]) =>
+                        `<option value="${key}">${filter.name}</option>`).join('')}
+                </select>
+            </p>
+
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+                <div>
+                    <label for="batch">Batch size</label>
+                    <input id="batch" type="number" min="1" max="50" style="${fieldStyle}">
+                </div>
+                <div>
+                    <label for="delay">Delay (seconds)</label>
+                    <input id="delay" type="number" min="3" style="${fieldStyle}">
+                </div>
+            </div>
+
+            <p>
+                <label for="mode">Forwarding mode</label>
+                <select id="mode" style="${fieldStyle}">
+                    <option value="auto">Automatic / individual fallback</option>
+                    <option value="attachments">Attachments</option>
+                    <option value="individual">Individual</option>
+                </select>
+            </p>
 
             <p>
                 <label>
@@ -551,18 +661,19 @@ Ready.
     const $ = id => panel.querySelector('#' + id);
 
     function update() {
+        const source = state.pending || state.armed;
         const count = Object.keys(
-            state.forwarded[state.scope] || {}
+            state.forwarded[source?.folderUrl] || {}
         ).length;
 
         $('status').textContent =
             (running ? 'Working' :
                 state.pending ? 'Pending confirmation' :
                     paused ? 'Paused' : 'Idle') +
-            ' | Forwarded: ' + count;
+            (source ? ` | ${source.folder} | Forwarded: ${count}` : ' | Folder not armed');
 
         $('pending').textContent = state.pending
-            ? state.pending.summaries.join('\n')
+            ? `To: ${state.pending.email}\n${state.pending.summaries.join('\n')}`
             : '';
 
         $('start').disabled = running || !!state.pending;
@@ -570,11 +681,14 @@ Ready.
         $('sent').disabled = running || !state.pending;
         $('release').disabled = running || !state.pending;
 
-        for (const id of ['email', 'batch', 'delay', 'mode', 'dry']) {
+        for (const id of ['folder', 'filter', 'email', 'batch', 'delay', 'mode', 'dry']) {
             $(id).disabled = running || !!state.pending;
         }
     }
 
+    migrateLegacyState();
+    $('folder').value = state.folder;
+    $('filter').value = state.filter;
     $('email').value = state.email;
     $('batch').value = state.batchSize;
     $('delay').value = state.delay;
