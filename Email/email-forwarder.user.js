@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Outlook Email Forwarder
 // @namespace    https://github.com/amallar428/Userscripts
-// @version      1.2.6
-// @description  Prepare batches of Outlook forwards from a selected folder and message filter
+// @version      1.3.0
+// @description  Forward Outlook messages in batches from a selected folder after one approval
 // @author       amallar428
 // @match        https://outlook.cloud.microsoft/*
 // @match        https://outlook.office.com/*
@@ -24,6 +24,7 @@
     const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
     const fold = s => norm(s).toLowerCase();
     const DEFAULT_FOLDER = 'Dormspam';
+    const DEFAULT_SUBJECT = '[{folder}] Forwarded emails {date} – batch {batch} of {total}';
     const GMAIL = /^[a-z0-9][a-z0-9._+-]*@gmail\.com$/i;
     const FILTERS = {
         unread: { name: 'Unread only', menu: 'Unread', labels: ['unread', 'unread only'] },
@@ -45,8 +46,10 @@
         email: '',
         batchSize: 10,
         delay: 5,
+        maxBatches: 0,
+        subject: DEFAULT_SUBJECT,
         dryRun: true,
-        mode: 'auto',
+        mode: 'attachments',
         armed: null,
         forwarded: {},
         pending: null
@@ -54,6 +57,7 @@
 
     let running = false;
     let paused = false;
+    let plan = null;
 
     function save() {
         GM_setValue(KEY, state);
@@ -140,7 +144,8 @@
     }
 
     function folderUrl() {
-        return location.origin + location.pathname.replace(/\/$/, '');
+        // Opening a message or draft appends to the folder's path.
+        return location.origin + location.pathname.replace(/\/(?:id|compose)(?:\/.*)?$/, '').replace(/\/$/, '');
     }
 
     function matchesFolderLabel(text, name) {
@@ -393,32 +398,9 @@
         throw new Error('Could not verify message selection.');
     }
 
-    async function selectRows(rows) {
-        if (getRows().some(selected)) {
-            throw new Error('Clear existing Outlook selection first.');
-        }
-
-        for (const row of rows) {
-            if (paused) return;
-            await setRowSelection(row.key, true);
-        }
-
-        if (!paused) verifySelection(rows);
-    }
-
-    function verifySelection(rows) {
-        const actual = getRows()
-            .filter(selected)
-            .map(r => r.key)
-            .sort()
-            .join('|');
-
-        const expected = rows
-            .map(r => r.key)
-            .sort()
-            .join('|');
-
-        if (actual !== expected) {
+    // Checks the rendered rows; the draft's attachment count covers any scrolled out of view.
+    function verifySelection(keys) {
+        if (getRows().some(row => selected(row) !== keys.has(row.key))) {
             throw new Error('Selection does not match planned batch.');
         }
     }
@@ -463,14 +445,93 @@
             1, Math.min(50, Math.floor(Number($('batch').value) || 10))
         );
         state.delay = Math.max(3, Number($('delay').value) || 5);
+        state.maxBatches = Math.max(0, Math.floor(Number($('max').value) || 0));
+        state.subject = norm($('subject').value) || DEFAULT_SUBJECT;
         state.mode = $('mode').value;
         state.dryRun = $('dry').checked;
 
         save();
     }
 
+    function checkpoint() {
+        if (paused) throw new Error('Paused.');
+    }
+
+    async function waitFor(read, attempts, step = 200) {
+        for (let attempt = 0; attempt < attempts; attempt++) {
+            checkpoint();
+            const value = read();
+            if (value) return value;
+            await sleep(step);
+        }
+        return null;
+    }
+
+    function listScroller() {
+        for (let el = getRows()[0]?.element.parentElement; el && el !== document.body; el = el.parentElement) {
+            if (el.scrollHeight > el.clientHeight + 20 && /auto|scroll/.test(getComputedStyle(el).overflowY)) return el;
+        }
+        return null;
+    }
+
+    // Outlook only renders the rows near the viewport, so longer lists must be scrolled.
+    // Calls visit with each screen of rows until it returns true or the list ends.
+    async function sweepRows(visit, fromTop) {
+        if (fromTop) {
+            const list = listScroller();
+            if (list) list.scrollTop = 0;
+            await sleep(300);
+        }
+        for (let idle = 0; idle < 4;) {
+            checkpoint();
+            verifyArmed();
+            if (visit(getRows())) return;
+
+            const list = listScroller();
+            if (!list) return;
+            const { scrollTop, scrollHeight } = list;
+            list.scrollTop = scrollTop + Math.max(50, list.clientHeight * 0.8);
+            await sleep(350);
+            idle = list.scrollTop <= scrollTop + 1 && list.scrollHeight <= scrollHeight + 1 ? idle + 1 : 0;
+        }
+    }
+
+    async function locateRow(key) {
+        let row = null;
+        const find = rows => !!(row = rows.find(candidate => candidate.key === key));
+        if (!find(getRows())) await sweepRows(find, false);
+        if (!row) await sweepRows(find, true);
+        return row;
+    }
+
+    function subjectFor(batch, total, count) {
+        const values = {
+            folder: state.folder, batch, total, count,
+            date: new Date().toLocaleDateString('en-CA')
+        };
+        return norm(state.subject.replace(/\{(\w+)\}/g, (token, name) => values[name] ?? token));
+    }
+
+    function describePlan({ batches, size, note }) {
+        const messages = batches.flat();
+        const last = batches.at(-1).length;
+        const lines = [
+            `${messages.length} message(s) from “${state.folder}” (${FILTERS[state.filter].name})`,
+            state.mode === 'individual' ? `${batches.length} separate email(s)` :
+                `${batches.length} email(s) with up to ${size} attached messages each` +
+                (last < size ? ` (last one: ${last})` : ''),
+            `To: ${state.email}`
+        ];
+        if (state.mode === 'attachments') lines.push(`Subject: ${subjectFor(1, batches.length, batches[0].length)}`);
+        if (note) lines.push(note);
+        lines.push('', ...messages.slice(0, 10).map(r => '• ' + r.summary.slice(0, 80)));
+        if (messages.length > 10) lines.push(`…and ${messages.length - 10} more`);
+        return lines.join('\n');
+    }
+
+    // Counts the messages and prepares a plan. Nothing is selected or sent until it is approved.
     async function run() {
-        if (running || state.pending) return;
+        if (running || plan || state.pending) return;
 
         running = true;
         paused = false;
@@ -480,121 +541,55 @@
             readSettings();
             verifyArmed();
             const filterVerified = verifyView(state);
-
-            if (buttons(/^Send(?:\s*\(Ctrl\+Enter\))?$/i).length) {
-                throw new Error('Close existing email drafts first.');
-            }
+            if (draftOpen()) throw new Error('Close existing email drafts first.');
 
             const done = state.forwarded[state.armed.folderUrl] || {};
+            const size = state.mode === 'individual' ? 1 : state.batchSize;
+            const limit = state.maxBatches ? state.maxBatches * size : Infinity;
+            const checkUnread = state.filter === 'unread' && !filterVerified;
+            const found = new Map();
+            let unreadOnly = false;
+            const unsent = () => [...found.values()].filter(r => (!unreadOnly || r.unread) &&
+                !done[r.key] && !(r.legacyKey && done[r.legacyKey]));
 
-            const rows = getRows();
-            if (!rows.length) {
+            log('Counting messages. Keep this tab open; click Pause to stop.');
+            await sweepRows(rows => {
+                for (const { key, legacyKey, summary, unread, checkbox } of rows) {
+                    if (!found.has(key)) found.set(key, { key, legacyKey, summary, unread, selectable: !!checkbox });
+                }
+                // Row labels identify unread messages even when the filter itself is unreadable.
+                unreadOnly = checkUnread && [...found.values()].some(r => r.unread);
+                return (!checkUnread || unreadOnly) && unsent().length >= limit;
+            }, true);
+
+            if (!found.size) {
                 log('No message rows recognized in this view. If the folder isn’t empty, scroll the message list and retry.');
                 return;
             }
-
-            const size = state.mode === 'individual'
-                ? 1 : state.batchSize;
-
-            // Row labels identify unread messages even when the filter itself is unreadable.
-            const unreadOnly = state.filter === 'unread' && !filterVerified && rows.some(r => r.unread);
-            const eligible = unreadOnly ? rows.filter(r => r.unread) : rows;
-            let candidates = eligible
-                .filter(r => !done[r.key] && !(r.legacyKey && done[r.legacyKey])).slice(0, size);
-
-            if (!candidates.length) {
-                log(`All ${eligible.length} matching message(s) are already in the forwarding history. Scroll for more.`);
+            const messages = unsent().slice(0, limit);
+            if (!messages.length) {
+                log('Every matching message is already in the forwarding history.');
                 return;
             }
 
-            log('Found ' + candidates.length + ' candidate(s).');
-            const filterNote = filterVerified || unreadOnly || state.filter === 'all' ? '' : unreadableFilterNote();
-            if (unreadOnly) log('Included only messages Outlook labels as unread.');
-            if (filterNote) log(filterNote);
-            const unavailable = candidates.filter(row => !row.checkbox).length;
+            const batches = [];
+            for (let i = 0; i < messages.length; i += size) batches.push(messages.slice(i, i + size));
+            const proposed = {
+                batches, size,
+                note: filterVerified || unreadOnly || state.filter === 'all' ? '' : unreadableFilterNote()
+            };
+            const unavailable = messages.filter(r => !r.selectable).length;
+            const problem = unavailable && `${unavailable} message(s) lack a usable selection checkbox. ${CHECKBOX_HINT}`;
 
             if (state.dryRun) {
-                for (const r of candidates) log(r.summary);
-                if (unavailable) log(`${unavailable} candidate(s) lack a usable selection checkbox. ${CHECKBOX_HINT}`);
-                log('DRY RUN complete. No messages selected or drafts opened.');
+                log('DRY RUN. Nothing was selected or sent.\n' + describePlan(proposed));
+                if (problem) log(problem);
                 return;
             }
+            if (problem) throw new Error(problem);
 
-            if (unavailable) throw new Error(`${unavailable} candidate(s) lack a usable selection checkbox. ${CHECKBOX_HINT}`);
-
-            if (!confirm(
-                `Prepare forwarding for ${candidates.length} message(s) from ` +
-                `“${state.folder}” (${FILTERS[state.filter].name}) to ${state.email}?` +
-                (filterNote ? '\n\n' + filterNote : '') + '\n\n' +
-                candidates.slice(0, 10).map(r => '• ' + r.summary.slice(0, 80)).join('\n') +
-                (candidates.length > 10 ? `\n…and ${candidates.length - 10} more` : '')
-            )) return;
-
-            verifyArmed();
-            verifyView(state);
-            const recognized = getRows();
-            if (recognized.some(selected)) throw new Error('Clear existing Outlook selection first.');
-            const currentRows = new Map(recognized.map(row => [row.key, row]));
-            candidates = candidates.map(row => currentRows.get(row.key));
-            if (candidates.some(row => !row)) throw new Error('Message list changed. Try again.');
-            if (candidates.some(row => !row.checkbox)) throw new Error('Selection controls changed. ' + CHECKBOX_HINT);
-            rememberBatch(candidates);
-            await selectRows(candidates);
-
-            if (paused) return;
-            await sleep(500);
-            if (paused) return;
-            verifyArmed();
-            verifySelection(candidates);
-
-            const attachmentAction =
-                buttons(/^Forward as attachments?$/i);
-
-            if (
-                state.mode !== 'individual' &&
-                attachmentAction.length === 1
-            ) {
-                attachmentAction[0].click();
-
-                log('Attachment draft opened. Check attachments and address.');
-            } else if (state.mode === 'attachments') {
-                log('Batch selected. Use Outlook attachment drag-and-drop manually.');
-            } else {
-                // Safely deselect the batch and fall back to one message.
-                for (const row of getRows().filter(selected)) {
-                    if (paused) return;
-                    await setRowSelection(row.key, false);
-                }
-
-                if (paused) return;
-                if (getRows().some(selected)) {
-                    throw new Error('Could not clear selection.');
-                }
-
-                candidates = candidates.slice(0, 1);
-                rememberBatch(candidates);
-                await selectRows(candidates);
-
-                if (paused) return;
-                await sleep(400);
-                if (paused) return;
-                verifyArmed();
-                verifySelection(candidates);
-
-                const forward = buttons(/^Forward$/i);
-
-                if (forward.length === 1) {
-                    forward[0].click();
-                    log('Individual forwarding draft opened.');
-                } else {
-                    log('Use Outlook’s Forward action manually.');
-                }
-            }
-
-            log('Destination: ' + state.email);
-            log('Verify recipient, attachments and message, then send using Outlook.');
-            log('After confirming delivery, click Record Sent.');
-
+            plan = proposed;
+            log(`Ready: ${messages.length} message(s) in ${batches.length} email(s). Check the plan, then click Approve & Send.`);
         } catch (error) {
             log('STOP: ' + error.message);
         } finally {
@@ -603,7 +598,257 @@
         }
     }
 
-    async function recordSent() {
+    const SEND = /^Send(?:\s*\(Ctrl\+Enter\))?$/i;
+
+    function draftOpen() {
+        // Includes a disabled Send button, which Outlook can show while it is sending.
+        return query('button,[role="button"]').some(el => SEND.test(label(el)));
+    }
+
+    function readDraft() {
+        const send = buttons(SEND)[0];
+        const to = query('[contenteditable="true"][aria-label="To" i],input[aria-label="To" i]')[0];
+        const subject = query('input[aria-label="Subject" i],input[aria-label="Add a subject" i],' +
+            'input[placeholder="Add a subject" i]')[0] || null;
+        return send && to ? { send, to, subject } : null;
+    }
+
+    // Reads addresses from resolved recipient chips; text that is only typed does not count.
+    function draftRecipients() {
+        const draft = readDraft();
+        let area = draft?.to;
+        for (let depth = 0; area && depth < 4; depth++, area = area.parentElement) {
+            if (draft.subject && area.contains(draft.subject)) break;
+            const found = new Set();
+            for (const el of area.querySelectorAll('[aria-label],[title]')) {
+                const text = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`;
+                for (const address of text.match(/[^\s<>()[\]:;,"]+@[^\s<>()[\]:;,"]+/g) || []) {
+                    found.add(address.toLowerCase());
+                }
+            }
+            if (found.size) return [...found];
+        }
+        return [];
+    }
+
+    function draftAttachmentCount() {
+        const lists = query('[role="listbox"],[role="list"],[role="group"]').filter(el =>
+            /attachment/i.test(el.getAttribute('aria-label')) && !el.closest('[aria-label="Email message" i]'));
+        const counts = lists.map(el => query('[role="option"],[role="listitem"]', el).length);
+        for (const el of [...lists, ...buttons(/\b\d+ attachments?\b/i)]) {
+            if (el.closest('[aria-label="Email message" i],[aria-label^="Message list" i]')) continue;
+            counts.push(Number(label(el).match(/\b(\d+) attachments?\b/i)?.[1] || 0));
+        }
+        return Math.max(0, ...counts);
+    }
+
+    async function setSubject(text) {
+        const field = readDraft()?.subject;
+        if (!field) throw new Error('Could not find the draft’s subject field.');
+        field.focus();
+        // The prototype setter lets Outlook’s own change tracking notice the new value.
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, text);
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+        field.dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(300);
+    }
+
+    async function setRecipient(email) {
+        if (draftRecipients().length) return;
+        const { to } = readDraft();
+        to.focus();
+        document.execCommand('insertText', false, email);
+        await sleep(1000);
+        for (const type of ['keydown', 'keypress', 'keyup']) {
+            to.dispatchEvent(new KeyboardEvent(type, {
+                key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true
+            }));
+        }
+        if (await waitFor(() => draftRecipients().length, 10)) return;
+        to.blur();
+        await waitFor(() => draftRecipients().length, 15);
+    }
+
+    async function openForward(keys) {
+        const wanted = state.mode === 'attachments' ? /^forward as (?:an )?attachments?$/i : /^forward$/i;
+        const action = () => buttons(wanted).find(el => !el.closest('[role="option"]'));
+        const row = getRows().find(r => keys.has(r.key) && selected(r));
+        if (!row) throw new Error('The selected messages are no longer visible.');
+
+        let command = action();
+        if (!command) {
+            const box = row.element.getBoundingClientRect();
+            row.element.dispatchEvent(new MouseEvent('contextmenu', {
+                bubbles: true, cancelable: true, button: 2,
+                clientX: box.left + box.width / 3, clientY: box.top + box.height / 2
+            }));
+            command = await waitFor(action, 10);
+        }
+        if (!command) {
+            const submenu = buttons(/^(?:(?:other|more) reply actions|(?:more )?forward options)$/i)[0];
+            if (submenu) {
+                submenu.click();
+                command = await waitFor(action, 10);
+            }
+        }
+        if (!command) {
+            const items = query('[role="menuitem"]');
+            const seen = items.map(label).filter(Boolean).slice(0, 30).join(', ');
+            items[0]?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+            throw new Error(`Outlook didn’t offer “Forward${state.mode === 'attachments' ? ' as attachment' : ''}”. ` +
+                (seen ? `Its menu showed: ${seen}.` : 'Its right-click menu didn’t open.'));
+        }
+        command.click();
+    }
+
+    async function clearSelection(previousKey) {
+        // The previous batch can stay selected after its rows scroll out of view.
+        if (previousKey && !getRows().some(selected)) await locateRow(previousKey);
+        if (!getRows().some(selected)) return;
+        // Part of the previous batch may be selected outside the rendered rows.
+        const chosen = new Set();
+        await sweepRows(rows => {
+            const here = rows.filter(selected);
+            for (const row of here) chosen.add(row.key);
+            return chosen.size > 0 && !here.length;
+        }, true);
+        for (const key of chosen) {
+            const row = await locateRow(key);
+            if (row && selected(row)) await setRowSelection(key, false);
+            checkpoint();
+        }
+        if (getRows().some(selected)) throw new Error('Could not clear Outlook’s message selection.');
+    }
+
+    function restoreUnread(p) {
+        // Only unread-only batches can safely have their unread status restored.
+        if (p.filter !== 'unread' || p.folderUrl !== folderUrl() || draftOpen()) return;
+        try {
+            if (!verifyView(p) && !p.unread) return;
+            const actual = getRows().filter(selected).map(r => r.key).sort().join('|');
+            const markUnread = buttons(/^Mark as unread$/i);
+            if (actual === p.keys.slice().sort().join('|') && markUnread.length === 1) markUnread[0].click();
+        } catch (_) {
+            // Leave uncertain source messages untouched.
+        }
+    }
+
+    function recordBatch() {
+        const p = state.pending;
+        const history = state.forwarded[p.folderUrl] ||= {};
+        for (const key of p.keys) history[key] = Date.now();
+        state.pending = null;
+        save();
+        update();
+    }
+
+    async function sendBatch(messages, number, total, previousKey) {
+        if (!await waitFor(() => getRows().length, 75)) throw new Error('Outlook’s message list didn’t come back.');
+        verifyArmed();
+        verifyView(state);
+        if (draftOpen()) throw new Error('Close existing email drafts first.');
+        await clearSelection(previousKey);
+
+        let sendClicked = false;
+        try {
+            const batch = [];
+            for (const message of messages) {
+                checkpoint();
+                if (await locateRow(message.key)) {
+                    await setRowSelection(message.key, true);
+                    batch.push(message);
+                } else {
+                    log(`Skipped, no longer in the list: ${message.summary.slice(0, 80)}`);
+                }
+            }
+            checkpoint();
+            if (!batch.length) throw new Error('None of this batch’s messages are in the list anymore.');
+            const keys = new Set(batch.map(r => r.key));
+            await sleep(500);
+            verifySelection(keys);
+
+            await openForward(keys);
+            if (!await waitFor(readDraft, 75)) throw new Error('The forwarding draft didn’t open in this tab.');
+
+            const attachments = state.mode === 'attachments';
+            const subject = subjectFor(number, total, batch.length);
+            if (attachments) await setSubject(subject);
+            await setRecipient(state.email);
+            if (attachments) {
+                await waitFor(() => draftAttachmentCount() >= batch.length && !query('[role="progressbar"]').length, 300);
+                await sleep(500);
+            }
+            checkpoint();
+
+            const draft = readDraft();
+            if (!draft) throw new Error('The draft closed or its Send button is unavailable.');
+            const recipients = draftRecipients();
+            if (recipients.length !== 1 || recipients[0] !== state.email) {
+                throw new Error(`Could not confirm the recipient (found: ${recipients.join(', ') || 'none'}).`);
+            }
+            if (attachments) {
+                if (norm(draft.subject?.value) !== subject) throw new Error('Could not confirm the subject line.');
+                const count = draftAttachmentCount();
+                if (count < batch.length) {
+                    throw new Error(`Could only confirm ${count} of ${batch.length} attachments.`);
+                }
+                if (count > batch.length) log(`Outlook attached ${count} items, likely because of conversation threads.`);
+            }
+
+            rememberBatch(batch);
+            sendClicked = true;
+            draft.send.click();
+
+            // A click that leaves the draft open has not sent it.
+            for (let attempt = 0, closed = 0; attempt < 150; attempt++) {
+                await sleep(200);
+                closed = draftOpen() ? 0 : closed + 1;
+                if (closed < 3) continue;
+                restoreUnread(state.pending);
+                recordBatch();
+                log(`Sent ${number} of ${total} (${batch.length} message(s)).`);
+                return;
+            }
+            throw new Error('The draft is still open.');
+        } catch (error) {
+            throw new Error(error.message + (sendClicked ?
+                ' Check Sent Items, then click Record Sent or Release Unsent.' :
+                ` Batch ${number} was not sent. Discard its draft if one is open.`));
+        }
+    }
+
+    async function approve() {
+        if (!plan || running || state.pending) return;
+
+        const { batches } = plan;
+        plan = null;
+        running = true;
+        paused = false;
+        update();
+        try {
+            log('Approved. Keep this tab in front and don’t use Outlook until it finishes.');
+            for (const [index, messages] of batches.entries()) {
+                if (index) await sleep(state.delay * 1000);
+                checkpoint();
+                await sendBatch(messages, index + 1, batches.length, batches[index - 1]?.at(-1).key);
+            }
+            log(`Finished: ${batches.length} email(s) sent to ${state.email}.`);
+        } catch (error) {
+            log('STOP: ' + error.message);
+        } finally {
+            running = false;
+            update();
+        }
+    }
+
+    function cancelPlan() {
+        if (!plan || running) return;
+        plan = null;
+        update();
+        log('Plan canceled. Nothing was sent.');
+    }
+
+    function recordSent() {
         if (!state.pending || running) return;
 
         if (!confirm(
@@ -611,58 +856,9 @@
             state.pending.email + '.'
         )) return;
 
-        const p = state.pending;
-
-        running = true;
-        update();
-        try {
-            // Only unread-only batches can safely have their unread status restored.
-            if (p.filter === 'unread' && p.folderUrl === folderUrl()) {
-                try {
-                    if (!verifyView(p) && !p.unread) throw new Error('Original unread status is unknown.');
-
-                    const rows = getRows().filter(selected);
-                    const actual = rows.map(r => r.key).sort().join('|');
-                    const expected = p.keys.slice().sort().join('|');
-
-                    const markUnread = buttons(/^Mark as unread$/i);
-
-                    if (
-                        actual === expected &&
-                        markUnread.length === 1 &&
-                        !buttons(/^Send(?:\s*\(Ctrl\+Enter\))?$/i).length
-                    ) {
-                        markUnread[0].click();
-                        log('Requested restoration of unread status.');
-                    }
-                } catch (_) {
-                    // Leave uncertain source messages untouched.
-                }
-            }
-
-            const history = state.forwarded[p.folderUrl] ||= {};
-            for (const key of p.keys) {
-                history[key] = Date.now();
-            }
-            state.pending = null;
-            save();
-            log('Recorded ' + p.keys.length + ' forwarded message(s).');
-        } finally {
-            running = false;
-            update();
-        }
-
-        if (!paused && confirm('Prepare the next batch?')) {
-            running = true;
-            update();
-
-            await sleep(state.delay * 1000);
-
-            running = false;
-            update();
-
-            if (!paused) await run();
-        }
+        const count = state.pending.keys.length;
+        recordBatch();
+        log(`Recorded ${count} forwarded message(s).`);
     }
 
     function releasePending() {
@@ -680,7 +876,7 @@
     }
 
     async function arm() {
-        if (running || state.pending) return;
+        if (running || plan || state.pending) return;
 
         running = true;
         paused = false;
@@ -774,19 +970,23 @@
             element('div', 'display:grid;grid-template-columns:1fr 1fr;gap:8px',
                 field('div', 'Batch size', input('batch', { type: 'number', min: '1', max: '50' })),
                 field('div', 'Delay (seconds)', input('delay', { type: 'number', min: '3' }))),
+            field('p', 'Max batches (blank = all)', input('max', { type: 'number', min: '1' })),
+            field('p', 'Subject line ({folder}, {date}, {batch}, {total}, {count})',
+                input('subject', { type: 'text' })),
             field('p', 'Forwarding mode', dropdown('mode', [
-                ['auto', 'Automatic / individual fallback'],
-                ['attachments', 'Attachments'],
-                ['individual', 'Individual']
+                ['attachments', 'Batches, as email attachments'],
+                ['individual', 'One email per message (keeps its subject)']
             ])),
             element('p', '', element('label', '',
                 control('dry', element('input'), { type: 'checkbox' }), ' Dry run')),
             element('div', buttonRow,
-                button('arm', 'Arm Folder'), button('start', 'Start / Resume'), button('pause', 'Pause')),
+                button('arm', 'Arm Folder'), button('start', 'Review Batches'), button('pause', 'Pause')),
             control('status', element('p', 'font-weight:bold')),
+            control('pending', element('pre', 'white-space:pre-wrap;max-height:200px;overflow:auto')),
+            element('div', buttonRow,
+                button('approve', 'Approve & Send'), button('cancel', 'Cancel Plan')),
             element('div', buttonRow,
                 button('sent', 'Record Sent'), button('release', 'Release Unsent')),
-            control('pending', element('pre', 'white-space:pre-wrap;max-height:100px;overflow:auto')),
             control('log', element('pre',
                 'white-space:pre-wrap;max-height:180px;overflow:auto;background:#f1f3f5;padding:8px',
                 'Ready.'))))
@@ -800,32 +1000,33 @@
 
         $('status').textContent =
             (running ? 'Working' :
-                state.pending ? 'Pending confirmation' :
-                    paused ? 'Paused' : 'Idle') +
+                state.pending ? 'Was this batch sent?' :
+                    plan ? 'Waiting for approval' :
+                        paused ? 'Paused' : 'Idle') +
             (source ? ` | ${source.folder} | Forwarded: ${count}` : ' | Folder not armed');
 
         $('pending').textContent = state.pending
             ? `To: ${state.pending.email}\n${state.pending.summaries.join('\n')}`
-            : '';
+            : plan ? describePlan(plan) : '';
 
-        $('start').disabled = running || !!state.pending;
-        $('arm').disabled = running || !!state.pending;
-        $('sent').disabled = running || !state.pending;
-        $('release').disabled = running || !state.pending;
-
-        for (const id of ['folder', 'filter', 'email', 'batch', 'delay', 'mode', 'dry']) {
-            $(id).disabled = running || !!state.pending;
+        const locked = running || !!plan || !!state.pending;
+        for (const id of ['arm', 'start', 'folder', 'filter', 'email', 'batch', 'delay', 'max', 'subject', 'mode', 'dry']) {
+            $(id).disabled = locked;
         }
+        $('approve').disabled = $('cancel').disabled = running || !plan;
+        $('sent').disabled = $('release').disabled = running || !state.pending;
     }
 
     $('arm').onclick = arm;
     $('start').onclick = run;
+    $('approve').onclick = approve;
+    $('cancel').onclick = cancelPlan;
     $('sent').onclick = recordSent;
     $('release').onclick = releasePending;
 
     $('pause').onclick = () => {
         paused = true;
-        log('Paused. Pending drafts retained.');
+        if (running) log('Pausing. An email that is already sending will finish.');
         update();
     };
 
@@ -839,6 +1040,9 @@
         try {
             Object.assign(state, GM_getValue(KEY, {}));
             migrateLegacyState();
+            if (state.mode === 'auto') state.mode = 'attachments';
+            $('max').value = state.maxBatches || '';
+            $('subject').value = state.subject;
             $('folder').value = state.folder;
             $('filter').value = state.filter;
             $('email').value = state.email;
