@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Outlook Email Forwarder
 // @namespace    https://github.com/amallar428/Userscripts
-// @version      1.2.4
+// @version      1.2.5
 // @description  Prepare batches of Outlook forwards from a selected folder and message filter
 // @author       amallar428
 // @match        https://outlook.cloud.microsoft/*
@@ -350,40 +350,62 @@
         }
     }
 
+    const MESSAGE_ROWS = '[role="option"],[role="row"],[role="listitem"],' +
+        '[data-item-id],[data-message-id],[data-convid],[data-focusable-row="true"]';
+    const SELECTION_CONTROL = 'input[type="checkbox"],[role="checkbox"],[data-selection-toggle]';
+    const SELECT_LABEL = /^(?:de)?select(?: (?:a |an |this )?(?:message|item|conversation|email))?$/i;
+    const CHECKBOX_HINT = 'In Outlook, enable Checkboxes under Settings → Mail → Message list → Layout, then retry.';
+
+    function rowControls(el) {
+        const controls = query(SELECTION_CONTROL + ',button[aria-label],button[title],[role="button"][aria-label]', el)
+            .filter(c => !c.closest('[data-selection-all-toggle]') && (
+                c.matches(SELECTION_CONTROL) || SELECT_LABEL.test(label(c))
+            ));
+
+        // A wrapper and its native checkbox are one control, not two.
+        const outer = controls.filter(c => !controls.some(other => other !== c && other.contains(c)));
+        const clickable = outer.length === 1 ? controls.filter(c =>
+            !c.disabled && !c.closest('[aria-disabled="true"]')) : [];
+        const native = controls.filter(c => c.matches('input[type="checkbox"]'));
+        return {
+            controls,
+            checkbox: native.length ?
+                (native.length === 1 && clickable.includes(native[0]) ? native[0] : null) :
+                clickable[0] || null
+        };
+    }
+
     function getRows() {
-        const candidates = query(
-            '[role="option"],[role="row"],[role="listitem"],' +
-            '[data-item-id],[data-message-id]'
-        );
+        const lists = query('[role="listbox"][aria-label^="Message list" i]');
+        if (!lists.length) lists.push(...query('#MailList'));
+        const candidates = lists.length ?
+            [...new Set(lists.flatMap(list => query(MESSAGE_ROWS, list)))] : query(MESSAGE_ROWS);
 
         const rows = candidates.map(el => {
-            if (el.closest('[role="tree"],nav,[role="navigation"]')) {
+            if (el.closest('[role="tree"],nav,[role="navigation"],[role="dialog"],' +
+                '#ReadingPane,[aria-label="Reading pane" i],[aria-label="Email message" i]') ||
+                el.matches('[role="row"]') && el.querySelector('[role="columnheader"]')) {
                 return null;
             }
 
-            const checks = query(
-                'input[type="checkbox"],[role="checkbox"],' +
-                'button[aria-label]',
-                el
-            ).filter(c =>
-                c.matches('input[type="checkbox"],[role="checkbox"]') ||
-                /^(Select|Deselect)( message| item)?$/i.test(label(c))
-            );
-
-            if (checks.length !== 1) return null;
-
-            const summary = norm(el.innerText);
-
+            const selection = rowControls(el);
+            const text = norm(el.innerText);
+            const summary = text || label(el);
             if (!summary) return null;
 
-            const id =
-                el.getAttribute('data-message-id') ||
-                el.getAttribute('data-item-id');
+            const id = el.getAttribute('data-message-id') || el.getAttribute('data-item-id');
+            const conversation = el.closest('[data-convid]')?.getAttribute('data-convid');
+            const focusableRowId = el.matches('[data-focusable-row="true"]') ? el.id : null;
+            const listOption = lists.length && el.matches('[role="option"],[role="row"][aria-selected]');
+            if (!id && !conversation && !focusableRowId && !listOption && !selection.checkbox) return null;
 
+            const legacyKey = !id && text ? hash('text:' + text) : null;
             return {
                 element: el,
-                checkbox: checks[0],
-                key: hash(id ? 'id:' + id : 'text:' + summary),
+                ...selection,
+                key: hash(id ? 'id:' + id : conversation ? 'conversation:' + conversation :
+                    focusableRowId ? 'row:' + focusableRowId : 'text:' + summary),
+                legacyKey,
                 summary: summary.slice(0, 180)
             };
         }).filter(Boolean);
@@ -404,33 +426,41 @@
     }
 
     function selected(row) {
-        const c = row.checkbox;
-
-        return c.checked === true ||
-            c.getAttribute('aria-checked') === 'true' ||
-            c.getAttribute('aria-pressed') === 'true' ||
-            row.element.getAttribute('aria-selected') === 'true' ||
-            /^Deselect( message| item)?$/i.test(label(c));
+        return row.element.getAttribute('aria-selected') === 'true' ||
+            row.controls.some(c => c.checked === true ||
+                c.getAttribute('aria-checked') === 'true' ||
+                c.getAttribute('aria-pressed') === 'true' ||
+                /^deselect\b/i.test(label(c)));
     }
 
-    function selectRows(rows) {
+    async function setRowSelection(key, checked) {
+        verifyArmed();
+        const row = getRows().find(candidate => candidate.key === key);
+        if (row && selected(row) === checked) return;
+        if (!row?.checkbox?.isConnected) throw new Error('Message selection control disappeared. ' + CHECKBOX_HINT);
+
+        row.checkbox.click();
+        for (let attempt = 0; attempt < 10; attempt++) {
+            verifyArmed();
+            const current = getRows().find(candidate => candidate.key === key);
+            if (current && selected(current) === checked) return;
+            if (paused) return;
+            await sleep(50);
+        }
+        throw new Error('Could not verify message selection.');
+    }
+
+    async function selectRows(rows) {
         if (getRows().some(selected)) {
             throw new Error('Clear existing Outlook selection first.');
         }
 
         for (const row of rows) {
-            if (!row.checkbox.isConnected) {
-                throw new Error('Message list changed.');
-            }
-
-            row.checkbox.click();
-
-            if (!selected(row)) {
-                throw new Error('Could not verify message selection.');
-            }
+            if (paused) return;
+            await setRowSelection(row.key, true);
         }
 
-        verifySelection(rows);
+        if (!paused) verifySelection(rows);
     }
 
     function verifySelection(rows) {
@@ -514,25 +544,33 @@
 
             const done = state.forwarded[state.armed.folderUrl] || {};
 
-            let candidates = getRows().filter(r => !done[r.key]);
+            const rows = getRows();
+            if (!rows.length) {
+                log('No message rows recognized in this view. If the folder isn’t empty, scroll the message list and retry.');
+                return;
+            }
 
             const size = state.mode === 'individual'
                 ? 1 : state.batchSize;
 
-            candidates = candidates.slice(0, size);
+            let candidates = rows.filter(r => !done[r.key] && !(r.legacyKey && done[r.legacyKey])).slice(0, size);
 
             if (!candidates.length) {
-                log('No eligible recognized messages. Scroll to more messages and retry.');
+                log(`All ${rows.length} recognized message(s) are already in the forwarding history. Scroll for more.`);
                 return;
             }
 
             log('Found ' + candidates.length + ' candidate(s).');
+            const unavailable = candidates.filter(row => !row.checkbox).length;
 
             if (state.dryRun) {
                 for (const r of candidates) log(r.summary);
+                if (unavailable) log(`${unavailable} candidate(s) lack a usable selection checkbox. ${CHECKBOX_HINT}`);
                 log('DRY RUN complete. No messages selected or drafts opened.');
                 return;
             }
+
+            if (unavailable) throw new Error(`${unavailable} candidate(s) lack a usable selection checkbox. ${CHECKBOX_HINT}`);
 
             if (!confirm(
                 `Prepare forwarding for ${candidates.length} message(s) from ` +
@@ -545,12 +583,16 @@
             verifySourceFolder(state.folder);
             const active = activeFilter();
             if (active) requireFilter(state.filter, active);
-            const currentRows = new Map(getRows().map(row => [row.key, row]));
+            const recognized = getRows();
+            if (recognized.some(selected)) throw new Error('Clear existing Outlook selection first.');
+            const currentRows = new Map(recognized.map(row => [row.key, row]));
             candidates = candidates.map(row => currentRows.get(row.key));
             if (candidates.some(row => !row)) throw new Error('Message list changed. Try again.');
+            if (candidates.some(row => !row.checkbox)) throw new Error('Selection controls changed. ' + CHECKBOX_HINT);
             rememberBatch(candidates);
-            selectRows(candidates);
+            await selectRows(candidates);
 
+            if (paused) return;
             await sleep(500);
             if (paused) return;
             verifyArmed();
@@ -571,17 +613,20 @@
             } else {
                 // Safely deselect the batch and fall back to one message.
                 for (const row of getRows().filter(selected)) {
-                    row.checkbox.click();
+                    if (paused) return;
+                    await setRowSelection(row.key, false);
                 }
 
+                if (paused) return;
                 if (getRows().some(selected)) {
                     throw new Error('Could not clear selection.');
                 }
 
                 candidates = candidates.slice(0, 1);
                 rememberBatch(candidates);
-                selectRows(candidates);
+                await selectRows(candidates);
 
+                if (paused) return;
                 await sleep(400);
                 if (paused) return;
                 verifyArmed();
