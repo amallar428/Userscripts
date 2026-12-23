@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Outlook Email Forwarder
 // @namespace    https://github.com/amallar428/Userscripts
-// @version      1.2.3
+// @version      1.2.4
 // @description  Prepare batches of Outlook forwards from a selected folder and message filter
 // @author       amallar428
 // @match        https://outlook.cloud.microsoft/*
@@ -257,31 +257,74 @@
         return matches.size === 1 ? [...matches][0] : null;
     }
 
-    async function inspectOutlookFilterMenu(url) {
-        const trigger = document.getElementById('mailListFilterMenu');
-        if (!visible(trigger) || trigger.disabled || trigger.getAttribute('aria-disabled') === 'true') return null;
+    function outlookFilterMenuOpen(options = query(VIEW_FILTER_OPTIONS)) {
+        return options.length > 0 ||
+            document.getElementById('mailListFilterMenu')?.getAttribute('aria-expanded') === 'true';
+    }
 
-        const wasOpen = trigger.getAttribute('aria-expanded') === 'true' || query(VIEW_FILTER_OPTIONS).length > 0;
-        if (!wasOpen) trigger.click();
+    async function observeOutlookFilterMenu(url) {
+        const trigger = document.getElementById('mailListFilterMenu');
+        if (!outlookFilterMenuOpen() &&
+            (!visible(trigger) || trigger.disabled || trigger.getAttribute('aria-disabled') === 'true')) return null;
+
+        let sawMenu = false;
+        let latest = null;
+        let choiceMade = false;
+        let askedToClose = false;
+        function noteChoice(event) {
+            if (event.type !== 'click' && !['Enter', ' ', 'Spacebar'].includes(event.key)) return;
+            if (event.target?.closest?.(VIEW_FILTER_OPTIONS)) {
+                sawMenu = true;
+                choiceMade = true;
+                return;
+            }
+            const button = event.target?.closest?.('button,[role="button"]');
+            const clear = button && filterLabels(button).some(text => /^clear (?:the )?filters?$/.test(text));
+            if (sawMenu && (clear || event.target?.closest?.('#mailListFilterMenu'))) choiceMade = true;
+        }
+
+        document.addEventListener('click', noteChoice, true);
+        document.addEventListener('keydown', noteChoice, true);
         try {
-            // Some Outlook layouts only expose the current view as a checked menu option.
-            for (let attempt = 0; attempt < 20; attempt++) {
-                if (folderUrl() !== url || !trigger.isConnected) return null;
-                const filter = checkedOutlookFilter(query(VIEW_FILTER_OPTIONS));
-                if (filter) return filter;
-                await sleep(50);
+            if (!outlookFilterMenuOpen()) {
+                log('Open Outlook’s Filter menu so the script can read the checked option (20 seconds).');
+            }
+            for (let attempt = 0; attempt < 200; attempt++) {
+                if (paused || folderUrl() !== url) return null;
+                const options = query(VIEW_FILTER_OPTIONS);
+                if (outlookFilterMenuOpen(options)) {
+                    sawMenu = true;
+                    if (options.length) latest = checkedOutlookFilter(options);
+                    if (latest && !choiceMade && !askedToClose) {
+                        askedToClose = true;
+                        log(`Outlook shows “${FILTERS[latest].name}”. Click a blank area to close the menu.`);
+                    }
+                } else if (sawMenu) {
+                    const active = activeFilter();
+                    if (active || !choiceMade) return active || latest;
+
+                    // The menu closed on a selection; the last checked item may be stale.
+                    log('The filter may have changed. Reopen Outlook’s Filter menu to verify the new selection.');
+                    sawMenu = false;
+                    latest = null;
+                    choiceMade = false;
+                    askedToClose = false;
+                }
+                await sleep(100);
             }
             return null;
         } finally {
-            if (!wasOpen && folderUrl() === url && trigger.isConnected) {
-                const [option] = query(VIEW_FILTER_OPTIONS);
-                if (option) {
-                    option.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-                } else if (trigger.getAttribute('aria-expanded') === 'true') {
-                    trigger.click();
-                }
-            }
+            document.removeEventListener('click', noteChoice, true);
+            document.removeEventListener('keydown', noteChoice, true);
         }
+    }
+
+    function requireFilter(expected, active) {
+        if (active === expected) return;
+        const filter = FILTERS[expected];
+        const detail = active ? `Outlook currently shows “${FILTERS[active].name}”.` :
+            'The active Outlook filter could not be verified.';
+        throw new Error(`Select “${filter.menu || filter.name}” in Outlook’s Filter menu. ${detail}`);
     }
 
     async function verifyView(settings) {
@@ -289,17 +332,13 @@
         verifySourceFolder(settings.folder);
 
         let active = activeFilter();
-        if (!active) {
-            active = await inspectOutlookFilterMenu(url);
+        if (!active || outlookFilterMenuOpen()) {
+            active = await observeOutlookFilterMenu(url);
+            if (paused) return;
             if (folderUrl() !== url) throw new Error('Outlook changed folders while checking the filter. Try again.');
             verifySourceFolder(settings.folder);
         }
-        if (active !== settings.filter) {
-            const filter = FILTERS[settings.filter];
-            const detail = active ? `Outlook currently shows “${FILTERS[active].name}”.` :
-                'The active Outlook filter could not be verified.';
-            throw new Error(`Select “${filter.menu || filter.name}” in Outlook’s Filter menu. ${detail}`);
-        }
+        requireFilter(settings.filter, active);
     }
 
     function verifyArmed() {
@@ -500,9 +539,15 @@
                 `“${state.folder}” (${FILTERS[state.filter].name}) to ${state.email}?`
             )) return;
 
-            await verifyView(state);
-            if (paused) return;
+            // The synchronous confirmation does not allow interacting with Outlook.
+            // Recheck the source and rows without reopening the filter menu.
             verifyArmed();
+            verifySourceFolder(state.folder);
+            const active = activeFilter();
+            if (active) requireFilter(state.filter, active);
+            const currentRows = new Map(getRows().map(row => [row.key, row]));
+            candidates = candidates.map(row => currentRows.get(row.key));
+            if (candidates.some(row => !row)) throw new Error('Message list changed. Try again.');
             rememberBatch(candidates);
             selectRows(candidates);
 
@@ -578,9 +623,10 @@
         update();
         try {
             // Only unread-only batches can safely have their unread status restored.
-            if (p.filter === 'unread' && p.folderUrl === folderUrl()) {
+            if (p.filter === 'unread' && p.folderUrl === folderUrl() && !outlookFilterMenuOpen()) {
                 try {
-                    await verifyView(p);
+                    verifySourceFolder(p.folder);
+                    requireFilter(p.filter, activeFilter());
 
                     const rows = getRows().filter(selected);
                     const actual = rows.map(r => r.key).sort().join('|');
@@ -644,10 +690,12 @@
         if (running || state.pending) return;
 
         running = true;
+        paused = false;
         update();
         try {
             readSettings();
             await verifyView(state);
+            if (paused) return;
 
             state.armed = {
                 folderUrl: folderUrl(),
