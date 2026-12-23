@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Outlook Email Forwarder
 // @namespace    https://github.com/amallar428/Userscripts
-// @version      1.6.0
+// @version      1.7.0
 // @description  Forward Outlook messages in batches from a selected folder after one approval
 // @author       amallar428
 // @match        https://outlook.cloud.microsoft/*
@@ -60,6 +60,8 @@
         oldBatches: null,
         // Rejection emails already dealt with, so a reused subject line can't match them again.
         handledBounces: {},
+        // Messages found to be too large to email on their own: key -> { bytes, summary }.
+        tooLarge: {},
         pending: null
     };
 
@@ -551,7 +553,10 @@
         return norm(state.subject.replace(/\{(\w+)\}/g, (token, name) => values[name] ?? token));
     }
 
-    function describePlan({ batches, size, note }) {
+    const megabytes = bytes => (bytes / 1048576).toFixed(1) + ' MB';
+    const sizeLimit = () => state.maxMb ? state.maxMb * 1048576 : Infinity;
+
+    function describePlan({ batches, size, note, oversized }) {
         const messages = batches.flat();
         const last = batches.at(-1).length;
         const lines = [
@@ -563,9 +568,15 @@
         ];
         if (state.mode === 'attachments') {
             lines.push(`Subject: ${subjectFor(1, batches.length, batches[0].length)}`);
-            if (state.maxMb) lines.push(`Size limit: ${state.maxMb} MB each. Batches over it are split, which adds emails.`);
+            if (state.maxMb) lines.push(`Size limit: ${state.maxMb} MB each. Emails that reach it hold fewer messages, which can add emails.`);
         }
         if (note) lines.push(note);
+        if (oversized.length) {
+            lines.push('', `Skipping ${oversized.length} message(s) too large to email:`,
+                ...oversized.slice(0, 10).map(r => `• ${megabytes(r.bytes)}: ${r.summary}`));
+            if (oversized.length > 10) lines.push(`…and ${oversized.length - 10} more`);
+            lines.push('', 'Sending:');
+        }
         lines.push('', ...messages.slice(0, 10).map(r => '• ' + r.summary.slice(0, 80)));
         if (messages.length > 10) lines.push(`…and ${messages.length - 10} more`);
         return lines.join('\n');
@@ -591,8 +602,10 @@
             const checkUnread = state.filter === 'unread' && !filterVerified;
             const found = new Map();
             let unreadOnly = false;
-            const unsent = () => [...found.values()].filter(r => (!unreadOnly || r.unread) &&
+            const matching = () => [...found.values()].filter(r => (!unreadOnly || r.unread) &&
                 !done[r.key] && !(r.legacyKey && done[r.legacyKey]));
+            const oversized = r => state.mode === 'attachments' && state.tooLarge[r.key]?.bytes > sizeLimit();
+            const unsent = () => matching().filter(r => !oversized(r));
 
             log('Counting messages. Keep this tab open; click Pause to stop.');
             await sweepRows(rows => {
@@ -611,7 +624,9 @@
             }
             const messages = unsent().slice(0, limit);
             if (!messages.length) {
-                log('Every matching message is already in the forwarding history.');
+                const skipped = matching().length;
+                log(skipped ? `Nothing left to send except ${skipped} message(s) over ${state.maxMb} MB each.` :
+                    'Every matching message is already in the forwarding history.');
                 return;
             }
 
@@ -619,6 +634,7 @@
             for (let i = 0; i < messages.length; i += size) batches.push(messages.slice(i, i + size));
             const proposed = {
                 batches, size,
+                oversized: matching().filter(oversized).map(r => state.tooLarge[r.key]),
                 note: filterVerified || unreadOnly || state.filter === 'all' ? '' : unreadableFilterNote()
             };
             const unavailable = messages.filter(r => !r.selectable).length;
@@ -758,6 +774,18 @@
     // Outlook has no forward command for several messages, so this starts the same drag a user
     // would. Its data lists the message ids, so it stays valid after a draft replaces the list.
     async function pickUpSelection(keys) {
+        for (let attempt = 1; ; attempt++) {
+            try {
+                return await startDrag(keys);
+            } catch (error) {
+                // Outlook can need a moment to include the message that was just ticked.
+                if (attempt === 3) throw error;
+                await sleep(200);
+            }
+        }
+    }
+
+    async function startDrag(keys) {
         const row = getRows().find(r => keys.has(r.key) && selected(r));
         if (!row) throw new Error('The selected messages are no longer visible.');
 
@@ -767,7 +795,7 @@
         for (const source of sources) {
             const data = new DataTransfer();
             fireDrag(source, 'dragstart', data);
-            await sleep(100);
+            if (!data.types.length) await sleep(100);
 
             for (const type of data.types) seen.add(type);
             const type = [...data.types].find(name => /maillist/i.test(name));
@@ -799,35 +827,67 @@
             (seen.size ? ` (drag data: ${[...seen].join(', ')}).` : '.'));
     }
 
-    const megabytes = bytes => (bytes / 1048576).toFixed(1) + ' MB';
-
-    // Picks up the selected batch, moving messages from its end to leftover until it fits the limit.
-    async function pickUpWithinLimit(batch, keys, leftover) {
-        for (;;) {
-            const drag = await pickUpSelection(keys);
-            if (!state.maxMb) return drag;
-
-            const drop = () => fireDrag(drag.source, 'dragend', drag.data);
-            if (drag.bytes === null) {
-                drop();
-                throw new Error(`Outlook didn’t report message sizes (drag fields: ${drag.fields.join(', ') || 'none'}). ` +
-                    'Clear “Max MB per email” to send without the size check.');
-            }
-            if (drag.bytes <= state.maxMb * 1048576) return drag;
-
-            drop();
-            if (batch.length === 1) return { ...drag, tooLarge: true };
-            checkpoint();
-            const last = batch.pop();
-            if (!await locateRow(last)) throw new Error('A selected message disappeared from the list.');
-            await setRowSelection(last.key, false);
-            picked.delete(last.key);
-            keys.delete(last.key);
-            leftover.unshift(last);
-            if (!await locateRow(batch.at(-1))) throw new Error('A selected message disappeared from the list.');
+    // Returns the combined size of the ticked messages.
+    async function measureSelection(keys) {
+        const { source, data, bytes, fields } = await pickUpSelection(keys);
+        fireDrag(source, 'dragend', data);
+        if (bytes === null) {
+            throw new Error(`Outlook didn’t report message sizes (drag fields: ${fields.join(', ') || 'none'}). ` +
+                'Clear “Max MB per email” to send without the size check.');
         }
+        return bytes;
     }
 
+    // Ticks messages from the front of the queue, tallying their size, and stops before the
+    // batch would exceed either limit. The first message that doesn't fit stays in the queue.
+    async function fillBatch(queue, size) {
+        const batch = [];
+        const keys = new Set();
+        const limit = state.mode === 'attachments' ? sizeLimit() : Infinity;
+        let bytes = 0;
+        let skipped = 0;
+        let missing = 0;
+
+        while (queue.length && batch.length < size && missing < size) {
+            checkpoint();
+            const message = queue[0];
+            if (bytes + (message.bytes || 0) > limit) break;
+            if (!await locateRow(message)) {
+                log(`Skipped, no longer in the list: ${message.summary.slice(0, 80)}`);
+                queue.shift();
+                missing++;
+                continue;
+            }
+
+            picked.set(message.key, message);
+            await setRowSelection(message.key, true);
+            checkpoint();
+            keys.add(message.key);
+            if (limit < Infinity) {
+                const total = await measureSelection(keys);
+                message.bytes = total - bytes;
+                if (total > limit) {
+                    await setRowSelection(message.key, false);
+                    checkpoint();
+                    picked.delete(message.key);
+                    keys.delete(message.key);
+                    if (message.bytes <= limit) break;
+
+                    // Remembered, so later reviews leave it out from the start.
+                    state.tooLarge[message.key] = { bytes: message.bytes, summary: message.summary.slice(0, 80) };
+                    save();
+                    log(`Skipped, too large to email (${megabytes(message.bytes)}): ${message.summary.slice(0, 80)}`);
+                    queue.shift();
+                    skipped++;
+                    continue;
+                }
+                bytes = total;
+            }
+            batch.push(message);
+            queue.shift();
+        }
+        return { batch, keys, bytes, skipped };
+    }
     async function openNewDraft() {
         const create = buttons(/^new (?:e-?mail|mail|message)$/i)[0];
         if (create) {
@@ -1094,8 +1154,8 @@
         log(`Re-queued: ${entries.map(entry => entry.name).join(', ')}. Go back to “${state.armed.folder}” and click Review Batches.`);
     }
 
-    // Sends one email. Messages that don't fit the size limit are returned as leftover.
-    async function sendBatch(messages, number, remaining, size) {
+    // Fills and sends one email from the front of the queue.
+    async function sendBatch(queue, number, size) {
         if (!await waitFor(() => getRows().length, 75)) throw new Error('Outlook’s message list didn’t come back.');
         verifyArmed();
         verifyView(state);
@@ -1104,41 +1164,23 @@
 
         let sendClicked = false;
         try {
-            const batch = [];
-            for (const message of messages) {
-                checkpoint();
-                if (await locateRow(message)) {
-                    picked.set(message.key, message);
-                    await setRowSelection(message.key, true);
-                    batch.push(message);
-                } else {
-                    log(`Skipped, no longer in the list: ${message.summary.slice(0, 80)}`);
-                }
-            }
+            const { batch, keys, bytes, skipped } = await fillBatch(queue, size);
             checkpoint();
-            if (!batch.length) throw new Error('None of this batch’s messages are in the list anymore.');
-            const keys = new Set(batch.map(r => r.key));
-            await sleep(500);
+            if (!batch.length) {
+                if (skipped) return { sent: false, skipped };
+                throw new Error('None of this batch’s messages are in the list anymore.');
+            }
+            await sleep(300);
             verifySelection(keys);
 
             const attachments = state.mode === 'attachments';
-            const leftover = [];
-            let measured = '';
+            const measured = bytes ? ', ' + megabytes(bytes) : '';
             let subjects = [];
             let accepted = true;
             if (attachments) {
-                const drag = await pickUpWithinLimit(batch, keys, leftover);
-                if (drag.tooLarge) {
-                    log(`Skipped, too large to email (${megabytes(drag.bytes)}): ${batch[0].summary.slice(0, 80)}`);
-                    return { sent: false, leftover };
-                }
-                if (leftover.length) {
-                    await sleep(300);
-                    verifySelection(keys);
-                    log(`Over ${state.maxMb} MB, so ${leftover.length} message(s) move to the next email.`);
-                }
-                if (drag.bytes) measured = ', ' + megabytes(drag.bytes);
-                subjects = drag.subjects;
+                if (!await locateRow(batch.at(-1))) throw new Error('A selected message disappeared from the list.');
+                const drag = await pickUpSelection(keys);
+                if (drag.bytes > sizeLimit()) throw new Error(`The batch is over ${state.maxMb} MB.`);                subjects = drag.subjects;
                 await openNewDraft();
                 accepted = await dropOnDraft(drag);
             } else {
@@ -1146,9 +1188,8 @@
                 if (!await waitFor(readDraft, 75)) throw new Error('The forwarding draft didn’t open in this tab.');
             }
 
-            // Splitting a batch adds emails, so the total is updated as sizes become known.
-            const total = Math.min(state.maxBatches || Infinity,
-                number + Math.ceil((remaining + leftover.length) / size));
+            // The size limit can add emails, so the total is updated as sizes become known.
+            const total = Math.min(state.maxBatches || Infinity, number + Math.ceil(queue.length / size));
             const subject = subjectFor(number, total, batch.length);
             if (attachments) await setSubject(subject);
             await setRecipient(state.email);
@@ -1193,7 +1234,7 @@
                 restoreUnread(state.pending);
                 recordBatch();
                 log(`Sent ${number} of ${total} (${batch.length} message(s)${measured}).`);
-                return { sent: true, leftover };
+                return { sent: true, skipped };
             }
             throw new Error('The draft is still open.');
         } catch (error) {
@@ -1219,13 +1260,9 @@
             let tooLarge = 0;
             while (queue.length && count < limit) {
                 checkpoint();
-                const messages = queue.splice(0, size);
-                const { sent, leftover } = await sendBatch(messages, count + 1, queue.length, size);
-                queue.unshift(...leftover);
-                if (!sent) {
-                    tooLarge++;
-                    continue;
-                }
+                const { sent, skipped } = await sendBatch(queue, count + 1, size);
+                tooLarge += skipped;
+                if (!sent) continue;
                 count++;
                 if (queue.length && count < limit) await sleep(state.delay * 1000);
             }
