@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Outlook Email Forwarder
 // @namespace    https://github.com/amallar428/Userscripts
-// @version      1.5.0
+// @version      1.6.0
 // @description  Forward Outlook messages in batches from a selected folder after one approval
 // @author       amallar428
 // @match        https://outlook.cloud.microsoft/*
@@ -56,6 +56,10 @@
         forwarded: {},
         // Subject lines of sent batches, by the time recorded in the forwarding history.
         batchNames: {},
+        // Batches sent before subject lines were saved, oldest first: { time, count }.
+        oldBatches: null,
+        // Rejection emails already dealt with, so a reused subject line can't match them again.
+        handledBounces: {},
         pending: null
     };
 
@@ -499,7 +503,7 @@
 
     // Outlook only renders the rows near the viewport, so longer lists must be scrolled.
     // Calls visit with each screen of rows until it returns true or the list ends.
-    async function sweepRows(visit, fromTop) {
+    async function sweepRows(visit, fromTop, verify = verifyArmed) {
         if (fromTop) {
             const list = listScroller();
             if (list) list.scrollTop = 0;
@@ -507,7 +511,7 @@
         }
         for (let idle = 0; idle < 4;) {
             checkpoint();
-            verifyArmed();
+            verify();
             if (await visit(getRows())) return;
 
             const list = listScroller();
@@ -973,16 +977,121 @@
             log('Select the bounced batches in the list first.');
             return;
         }
-        const keys = groups.flatMap(group => group.keys);
-        if (!confirm(`Mark ${groups.length} batch(es), ${keys.length} message(s), as not delivered? ` +
+        const count = groups.reduce((sum, group) => sum + group.keys.length, 0);
+        if (!confirm(`Mark ${groups.length} batch(es), ${count} message(s), as not delivered? ` +
             'The next review will include them again.')) return;
+        markUndelivered(groups);
+    }
 
+    function markUndelivered(groups) {
+        const keys = groups.flatMap(group => group.keys);
         const history = state.forwarded[state.armed.folderUrl];
         for (const key of keys) delete history[key];
         for (const group of groups) delete state.batchNames[group.time];
         save();
         update();
         log(`${keys.length} message(s) will be included in the next review.`);
+    }
+
+    const BOUNCE = /rejected your message|undeliverable|delivery has failed|couldn['’]t be delivered/i;
+
+    function batchNumber(text) {
+        const match = text.match(/\bbatch (\d+) of (\d+)\b/i);
+        return match && { number: Number(match[1]), total: Number(match[2]) };
+    }
+
+    // “batch 1 of 3” must not match inside “batch 1 of 39”.
+    function mentions(text, name) {
+        const at = name ? text.indexOf(name) : -1;
+        return at >= 0 && !/\d/.test(text[at + name.length] || '');
+    }
+
+    // Finds rejection emails in the open folder and re-queues the batches they refer to.
+    async function checkBounces() {
+        if (running || plan || state.pending) return;
+
+        const bounces = new Map();
+        running = true;
+        paused = false;
+        update();
+        try {
+            if (!state.armed) throw new Error('Arm the source folder first.');
+            if (folderUrl() === state.armed.folderUrl) {
+                throw new Error('Open your Inbox in Outlook, then click Check for Bounces again.');
+            }
+            log('Looking for rejected batches in the open folder.');
+            let quiet = 0;
+            await sweepRows(rows => {
+                const before = bounces.size;
+                for (const row of rows) {
+                    const text = norm(row.element.innerText);
+                    if (BOUNCE.test(text) && !state.handledBounces[row.key]) bounces.set(row.key, text);
+                }
+                // Rejections arrive soon after sending, so there's no need to scan years of mail.
+                quiet = bounces.size > before ? 0 : quiet + 1;
+                return quiet >= 12;
+            }, true, () => {});
+        } catch (error) {
+            log('STOP: ' + error.message);
+            return;
+        } finally {
+            running = false;
+            update();
+        }
+
+        const groups = sentBatches();
+        const old = state.oldBatches || [];
+        // Small test runs came first; the main run starts at the first full-size batch.
+        const start = old.findIndex(batch => batch.count === Math.max(...old.map(b => b.count)));
+        const unnamed = [...bounces.values()]
+            .filter(text => !groups.some(group => mentions(text, state.batchNames[group.time])))
+            .map(batchNumber).filter(Boolean);
+        const mainTotal = Math.max(0, ...unnamed.map(batch => batch.total));
+
+        const found = new Map();
+        const unmatched = [];
+        let byOrder = false;
+        for (const [key, text] of bounces) {
+            const batch = batchNumber(text);
+            const named = groups.filter(group => mentions(text, state.batchNames[group.time]));
+            let group = named.length === 1 ? named[0] : null;
+            if (!named.length && batch && batch.total === mainTotal && start >= 0) {
+                const time = old[start + batch.number - 1]?.time;
+                group = groups.find(candidate => candidate.time === time) || null;
+                if (group) byOrder = true;
+            }
+            const name = batch ? `batch ${batch.number} of ${batch.total}` : text.slice(0, 80);
+            if (!group) {
+                unmatched.push(name);
+                continue;
+            }
+            const entry = found.get(group.time) || { group, name, bounces: [] };
+            entry.bounces.push(key);
+            found.set(group.time, entry);
+        }
+
+        if (unmatched.length) {
+            log(`Could not match: ${unmatched.join('; ')}. If they still need resending, select them under Sent batches.`);
+        }
+        const entries = [...found.values()].sort((a, b) => a.group.time - b.group.time);
+        if (!entries.length) {
+            if (!unmatched.length) log('No new rejected batches found.');
+            return;
+        }
+        const count = entries.reduce((sum, entry) => sum + entry.group.keys.length, 0);
+        if (!confirm(`Rejected batches found:\n` + entries.map(({ group, name }) =>
+            `• ${name}: sent ${new Date(group.time).toLocaleTimeString()}, ${group.keys.length} message(s)`).join('\n') +
+            (byOrder ? '\n\nBatches without a saved subject line were matched by the order they were sent. ' +
+                'Each should have been sent shortly before its rejection arrived.' : '') +
+            `\n\nInclude these ${count} message(s) in the next review?`)) {
+            log('Nothing was re-queued.');
+            return;
+        }
+        for (const entry of entries) {
+            for (const key of entry.bounces) state.handledBounces[key] = Date.now();
+        }
+        markUndelivered(entries.map(entry => entry.group));
+        log(`Re-queued: ${entries.map(entry => entry.name).join(', ')}. Go back to “${state.armed.folder}” and click Review Batches.`);
     }
 
     // Sends one email. Messages that don't fit the size limit are returned as leftover.
@@ -1281,7 +1390,8 @@
                 button('sent', 'Record Sent'), button('release', 'Release Unsent')),
             field('p', 'Sent batches (select any that bounced; Ctrl+click for several)',
                 control('history', element('select', fieldStyle), { multiple: true, size: 5 })),
-            button('requeue', 'Resend Bounced'),
+            element('div', buttonRow,
+                button('bounces', 'Check for Bounces'), button('requeue', 'Resend Selected')),
             control('log', element('pre',
                 'white-space:pre-wrap;max-height:180px;overflow:auto;background:#f1f3f5;padding:8px',
                 'Ready.'))))
@@ -1315,7 +1425,7 @@
         }
 
         const locked = running || !!plan || !!state.pending;
-        for (const id of ['arm', 'start', 'folder', 'filter', 'email', 'batch', 'delay', 'max', 'maxmb', 'subject', 'mode', 'dry', 'history', 'requeue']) {
+        for (const id of ['arm', 'start', 'folder', 'filter', 'email', 'batch', 'delay', 'max', 'maxmb', 'subject', 'mode', 'dry', 'history', 'requeue', 'bounces']) {
             $(id).disabled = locked;
         }
         $('approve').disabled = $('cancel').disabled = running || !plan;
@@ -1329,6 +1439,7 @@
     $('sent').onclick = recordSent;
     $('release').onclick = releasePending;
     $('requeue').onclick = requeueBounced;
+    $('bounces').onclick = checkBounces;
 
     $('pause').onclick = () => {
         paused = true;
@@ -1347,6 +1458,13 @@
             Object.assign(state, GM_getValue(KEY, {}));
             migrateLegacyState();
             if (state.mode === 'auto') state.mode = 'attachments';
+            if (!state.oldBatches && state.armed) {
+                // Saved once, so re-queuing a batch doesn't renumber the ones after it.
+                state.oldBatches = sentBatches().reverse()
+                    .filter(group => !state.batchNames[group.time])
+                    .map(({ time, keys }) => ({ time, count: keys.length }));
+                save();
+            }
             $('max').value = state.maxBatches || '';
             $('maxmb').value = state.maxMb || '';
             $('subject').value = state.subject;
