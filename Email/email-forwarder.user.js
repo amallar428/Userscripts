@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Outlook Email Forwarder
 // @namespace    https://github.com/amallar428/Userscripts
-// @version      1.4.1
+// @version      1.4.2
 // @description  Forward Outlook messages in batches from a selected folder after one approval
 // @author       amallar428
 // @match        https://outlook.cloud.microsoft/*
@@ -58,6 +58,8 @@
     let running = false;
     let paused = false;
     let plan = null;
+    // Messages this script has ticked. Outlook keeps them ticked after a batch is sent.
+    const picked = new Map();
 
     function save() {
         GM_setValue(KEY, state);
@@ -399,8 +401,22 @@
         throw new Error('Could not verify message selection.');
     }
 
-    // Checks the rendered rows; the draft's attachment count covers any scrolled out of view.
+    // Reads Outlook's “27 conversations selected” header, which also counts rows out of view.
+    // Returns null when there is no such header.
+    function selectionCount() {
+        for (const el of document.querySelectorAll('div,span,h1,h2,[role="heading"]')) {
+            if (el.children.length > 3 || panel.contains(el)) continue;
+            const match = norm(el.textContent).match(/^([\d,]+) (?:conversations?|messages?|items?|emails?) selected$/i);
+            if (match && visible(el)) return Number(match[1].replace(/,/g, ''));
+        }
+        return null;
+    }
+
     function verifySelection(keys) {
+        const count = selectionCount();
+        if (count !== null && count !== keys.size) {
+            throw new Error(`Outlook shows ${count} selected instead of ${keys.size}.`);
+        }
         if (getRows().some(row => selected(row) !== keys.has(row.key))) {
             throw new Error('Selection does not match planned batch.');
         }
@@ -486,7 +502,7 @@
         for (let idle = 0; idle < 4;) {
             checkpoint();
             verifyArmed();
-            if (visit(getRows())) return;
+            if (await visit(getRows())) return;
 
             const list = listScroller();
             if (!list) return;
@@ -497,10 +513,22 @@
         }
     }
 
-    async function locateRow(key) {
-        let row = null;
-        const find = rows => !!(row = rows.find(candidate => candidate.key === key));
-        if (!find(getRows())) await sweepRows(find, false);
+    // Looks on screen, then where the message was when the plan was made.
+    async function nearRow({ key, top }) {
+        const find = () => getRows().find(candidate => candidate.key === key);
+        const row = find();
+        if (row) return row;
+        const list = listScroller();
+        if (!list || top === undefined) return null;
+        list.scrollTop = top;
+        return waitFor(find, 10, 100);
+    }
+
+    async function locateRow(message) {
+        let row = await nearRow(message);
+        if (row) return row;
+        const find = rows => !!(row = rows.find(candidate => candidate.key === message.key));
+        await sweepRows(find, false);
         if (!row) await sweepRows(find, true);
         return row;
     }
@@ -555,8 +583,9 @@
 
             log('Counting messages. Keep this tab open; click Pause to stop.');
             await sweepRows(rows => {
+                const top = listScroller()?.scrollTop;
                 for (const { key, legacyKey, summary, unread, checkbox } of rows) {
-                    if (!found.has(key)) found.set(key, { key, legacyKey, summary, unread, selectable: !!checkbox });
+                    if (!found.has(key)) found.set(key, { key, legacyKey, summary, unread, top, selectable: !!checkbox });
                 }
                 // Row labels identify unread messages even when the filter itself is unreadable.
                 unreadOnly = checkUnread && [...found.values()].some(r => r.unread);
@@ -828,25 +857,32 @@
         command.click();
     }
 
-    async function clearSelection(previousKey) {
-        // The previous batch can stay selected after its rows scroll out of view.
-        if (previousKey && !getRows().some(selected)) await locateRow(previousKey);
-        if (!getRows().some(selected)) return;
-        // Part of the previous batch may be selected outside the rendered rows.
-        const chosen = new Set();
-        await sweepRows(rows => {
-            const here = rows.filter(selected);
-            for (const row of here) chosen.add(row.key);
-            return chosen.size > 0 && !here.length;
-        }, true);
-        for (const key of chosen) {
-            const row = await locateRow(key);
-            if (row && selected(row)) await setRowSelection(key, false);
+    async function clearSelection() {
+        // Earlier batches can still be ticked far outside the rendered rows.
+        for (const message of [...picked.values()]) {
+            const row = await nearRow(message);
+            if (!row) continue;
+            if (selected(row)) await setRowSelection(message.key, false);
             checkpoint();
+            picked.delete(message.key);
         }
-        if (getRows().some(selected)) throw new Error('Could not clear Outlook’s message selection.');
+        const clear = () => !selectionCount() && !getRows().some(selected);
+        if (!await waitFor(clear, 5)) {
+            // Something else is ticked, such as messages selected by hand.
+            const expected = selectionCount() || 0;
+            let cleared = 0;
+            await sweepRows(async rows => {
+                for (const row of rows.filter(selected)) {
+                    await setRowSelection(row.key, false);
+                    checkpoint();
+                    cleared++;
+                }
+                return cleared >= expected;
+            }, true);
+            if (!await waitFor(clear, 5)) throw new Error('Could not clear Outlook’s message selection.');
+        }
+        picked.clear();
     }
-
     function restoreUnread(p) {
         // Only unread-only batches can safely have their unread status restored.
         if (p.filter !== 'unread' || p.folderUrl !== folderUrl() || draftOpen()) return;
@@ -869,19 +905,20 @@
         update();
     }
 
-    async function sendBatch(messages, number, total, previousKey) {
+    async function sendBatch(messages, number, total) {
         if (!await waitFor(() => getRows().length, 75)) throw new Error('Outlook’s message list didn’t come back.');
         verifyArmed();
         verifyView(state);
         if (draftOpen()) throw new Error('Close existing email drafts first.');
-        await clearSelection(previousKey);
+        await clearSelection();
 
         let sendClicked = false;
         try {
             const batch = [];
             for (const message of messages) {
                 checkpoint();
-                if (await locateRow(message.key)) {
+                if (await locateRow(message)) {
+                    picked.set(message.key, message);
                     await setRowSelection(message.key, true);
                     batch.push(message);
                 } else {
@@ -974,7 +1011,7 @@
             for (const [index, messages] of batches.entries()) {
                 if (index) await sleep(state.delay * 1000);
                 checkpoint();
-                await sendBatch(messages, index + 1, batches.length, batches[index - 1]?.at(-1).key);
+                await sendBatch(messages, index + 1, batches.length);
             }
             log(`Finished: ${batches.length} email(s) sent to ${state.email}.`);
         } catch (error) {
