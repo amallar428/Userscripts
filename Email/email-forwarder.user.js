@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Outlook Email Forwarder
 // @namespace    https://github.com/amallar428/Userscripts
-// @version      1.4.2
+// @version      1.5.0
 // @description  Forward Outlook messages in batches from a selected folder after one approval
 // @author       amallar428
 // @match        https://outlook.cloud.microsoft/*
@@ -47,11 +47,15 @@
         batchSize: 10,
         delay: 5,
         maxBatches: 0,
+        // Encoding adds about 37%, so 18 MB of messages becomes roughly a 25 MB email.
+        maxMb: 18,
         subject: DEFAULT_SUBJECT,
         dryRun: true,
         mode: 'attachments',
         armed: null,
         forwarded: {},
+        // Subject lines of sent batches, by the time recorded in the forwarding history.
+        batchNames: {},
         pending: null
     };
 
@@ -422,12 +426,13 @@
         }
     }
 
-    function rememberBatch(rows) {
+    function rememberBatch(rows, name) {
         state.pending = {
             ...state.armed,
             keys: rows.map(r => r.key),
             summaries: rows.map(r => r.summary),
             unread: rows.every(r => r.unread),
+            name,
             created: new Date().toISOString()
         };
 
@@ -463,6 +468,7 @@
         );
         state.delay = Math.max(3, Number($('delay').value) || 5);
         state.maxBatches = Math.max(0, Math.floor(Number($('max').value) || 0));
+        state.maxMb = Math.max(0, Number($('maxmb').value) || 0);
         state.subject = norm($('subject').value) || DEFAULT_SUBJECT;
         state.mode = $('mode').value;
         state.dryRun = $('dry').checked;
@@ -551,7 +557,10 @@
                 (last < size ? ` (last one: ${last})` : ''),
             `To: ${state.email}`
         ];
-        if (state.mode === 'attachments') lines.push(`Subject: ${subjectFor(1, batches.length, batches[0].length)}`);
+        if (state.mode === 'attachments') {
+            lines.push(`Subject: ${subjectFor(1, batches.length, batches[0].length)}`);
+            if (state.maxMb) lines.push(`Size limit: ${state.maxMb} MB each. Batches over it are split, which adds emails.`);
+        }
         if (note) lines.push(note);
         lines.push('', ...messages.slice(0, 10).map(r => '• ' + r.summary.slice(0, 80)));
         if (messages.length > 10) lines.push(`…and ${messages.length - 10} more`);
@@ -773,10 +782,46 @@
                 fireDrag(source, 'dragend', data);
                 throw new Error(`Outlook’s drag contained ${count} message(s) instead of ${keys.size}.`);
             }
-            return { source, data, subjects: (details.subjects || []).map(norm).filter(Boolean) };
+            const sizes = [].concat(details.sizes ?? details.size ?? []).map(Number);
+            const measured = sizes.length === keys.size && sizes.every(size => size > 0);
+            return {
+                source, data,
+                subjects: (details.subjects || []).map(norm).filter(Boolean),
+                bytes: measured ? sizes.reduce((sum, size) => sum + size, 0) : null,
+                fields: Object.keys(details)
+            };
         }
         throw new Error('Outlook didn’t start dragging the selected messages' +
             (seen.size ? ` (drag data: ${[...seen].join(', ')}).` : '.'));
+    }
+
+    const megabytes = bytes => (bytes / 1048576).toFixed(1) + ' MB';
+
+    // Picks up the selected batch, moving messages from its end to leftover until it fits the limit.
+    async function pickUpWithinLimit(batch, keys, leftover) {
+        for (;;) {
+            const drag = await pickUpSelection(keys);
+            if (!state.maxMb) return drag;
+
+            const drop = () => fireDrag(drag.source, 'dragend', drag.data);
+            if (drag.bytes === null) {
+                drop();
+                throw new Error(`Outlook didn’t report message sizes (drag fields: ${drag.fields.join(', ') || 'none'}). ` +
+                    'Clear “Max MB per email” to send without the size check.');
+            }
+            if (drag.bytes <= state.maxMb * 1048576) return drag;
+
+            drop();
+            if (batch.length === 1) return { ...drag, tooLarge: true };
+            checkpoint();
+            const last = batch.pop();
+            if (!await locateRow(last)) throw new Error('A selected message disappeared from the list.');
+            await setRowSelection(last.key, false);
+            picked.delete(last.key);
+            keys.delete(last.key);
+            leftover.unshift(last);
+            if (!await locateRow(batch.at(-1))) throw new Error('A selected message disappeared from the list.');
+        }
     }
 
     async function openNewDraft() {
@@ -899,13 +944,49 @@
     function recordBatch() {
         const p = state.pending;
         const history = state.forwarded[p.folderUrl] ||= {};
-        for (const key of p.keys) history[key] = Date.now();
+        const sentAt = Date.now();
+        for (const key of p.keys) history[key] = sentAt;
+        if (p.name) state.batchNames[sentAt] = p.name;
         state.pending = null;
         save();
         update();
     }
 
-    async function sendBatch(messages, number, total) {
+    // Groups the forwarding history into batches, newest first.
+    function sentBatches() {
+        const history = state.forwarded[(state.pending || state.armed)?.folderUrl] || {};
+        const groups = [];
+        for (const [key, time] of Object.entries(history).sort((a, b) => a[1] - b[1])) {
+            const group = groups.at(-1);
+            // Older versions stamped each message separately, a few milliseconds apart.
+            if (group && time - group.time < 1000) group.keys.push(key);
+            else groups.push({ time, keys: [key] });
+        }
+        return groups.reverse();
+    }
+
+    function requeueBounced() {
+        if (running || plan || state.pending) return;
+        const chosen = new Set([...$('history').children].filter(o => o.selected).map(o => Number(o.value)));
+        const groups = sentBatches().filter(group => chosen.has(group.time));
+        if (!groups.length) {
+            log('Select the bounced batches in the list first.');
+            return;
+        }
+        const keys = groups.flatMap(group => group.keys);
+        if (!confirm(`Mark ${groups.length} batch(es), ${keys.length} message(s), as not delivered? ` +
+            'The next review will include them again.')) return;
+
+        const history = state.forwarded[state.armed.folderUrl];
+        for (const key of keys) delete history[key];
+        for (const group of groups) delete state.batchNames[group.time];
+        save();
+        update();
+        log(`${keys.length} message(s) will be included in the next review.`);
+    }
+
+    // Sends one email. Messages that don't fit the size limit are returned as leftover.
+    async function sendBatch(messages, number, remaining, size) {
         if (!await waitFor(() => getRows().length, 75)) throw new Error('Outlook’s message list didn’t come back.');
         verifyArmed();
         verifyView(state);
@@ -932,10 +1013,22 @@
             verifySelection(keys);
 
             const attachments = state.mode === 'attachments';
+            const leftover = [];
+            let measured = '';
             let subjects = [];
             let accepted = true;
             if (attachments) {
-                const drag = await pickUpSelection(keys);
+                const drag = await pickUpWithinLimit(batch, keys, leftover);
+                if (drag.tooLarge) {
+                    log(`Skipped, too large to email (${megabytes(drag.bytes)}): ${batch[0].summary.slice(0, 80)}`);
+                    return { sent: false, leftover };
+                }
+                if (leftover.length) {
+                    await sleep(300);
+                    verifySelection(keys);
+                    log(`Over ${state.maxMb} MB, so ${leftover.length} message(s) move to the next email.`);
+                }
+                if (drag.bytes) measured = ', ' + megabytes(drag.bytes);
                 subjects = drag.subjects;
                 await openNewDraft();
                 accepted = await dropOnDraft(drag);
@@ -944,6 +1037,9 @@
                 if (!await waitFor(readDraft, 75)) throw new Error('The forwarding draft didn’t open in this tab.');
             }
 
+            // Splitting a batch adds emails, so the total is updated as sizes become known.
+            const total = Math.min(state.maxBatches || Infinity,
+                number + Math.ceil((remaining + leftover.length) / size));
             const subject = subjectFor(number, total, batch.length);
             if (attachments) await setSubject(subject);
             await setRecipient(state.email);
@@ -976,7 +1072,7 @@
             const send = await waitFor(() => buttons(SEND)[0], 25);
             if (!send) throw new Error('Outlook’s Send button stayed disabled.');
 
-            rememberBatch(batch);
+            rememberBatch(batch, attachments ? subject : batch[0].summary.slice(0, 80));
             sendClicked = true;
             send.click();
 
@@ -987,8 +1083,8 @@
                 if (closed < 3) continue;
                 restoreUnread(state.pending);
                 recordBatch();
-                log(`Sent ${number} of ${total} (${batch.length} message(s)).`);
-                return;
+                log(`Sent ${number} of ${total} (${batch.length} message(s)${measured}).`);
+                return { sent: true, leftover };
             }
             throw new Error('The draft is still open.');
         } catch (error) {
@@ -1001,19 +1097,32 @@
     async function approve() {
         if (!plan || running || state.pending) return;
 
-        const { batches } = plan;
+        const { batches, size } = plan;
+        const queue = batches.flat();
+        const limit = state.maxBatches || Infinity;
         plan = null;
         running = true;
         paused = false;
         update();
         try {
             log('Approved. Keep this tab in front and don’t use Outlook until it finishes.');
-            for (const [index, messages] of batches.entries()) {
-                if (index) await sleep(state.delay * 1000);
+            let count = 0;
+            let tooLarge = 0;
+            while (queue.length && count < limit) {
                 checkpoint();
-                await sendBatch(messages, index + 1, batches.length);
+                const messages = queue.splice(0, size);
+                const { sent, leftover } = await sendBatch(messages, count + 1, queue.length, size);
+                queue.unshift(...leftover);
+                if (!sent) {
+                    tooLarge++;
+                    continue;
+                }
+                count++;
+                if (queue.length && count < limit) await sleep(state.delay * 1000);
             }
-            log(`Finished: ${batches.length} email(s) sent to ${state.email}.`);
+            log(`Finished: ${count} email(s) sent to ${state.email}.` +
+                (tooLarge ? ` ${tooLarge} message(s) were too large and were not sent.` : '') +
+                (queue.length ? ` ${queue.length} planned message(s) are left for the next run.` : ''));
         } catch (error) {
             log('STOP: ' + error.message);
         } finally {
@@ -1149,9 +1258,11 @@
             field('p', 'Message filter', dropdown('filter',
                 Object.entries(FILTERS).map(([key, filter]) => [key, filter.name]))),
             element('div', 'display:grid;grid-template-columns:1fr 1fr;gap:8px',
-                field('div', 'Batch size', input('batch', { type: 'number', min: '1', max: '50' })),
+                field('div', 'Max messages per batch', input('batch', { type: 'number', min: '1', max: '50' })),
                 field('div', 'Delay (seconds)', input('delay', { type: 'number', min: '3' }))),
-            field('p', 'Max batches (blank = all)', input('max', { type: 'number', min: '1' })),
+            element('div', 'display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px',
+                field('div', 'Max batches (blank = all)', input('max', { type: 'number', min: '1' })),
+                field('div', 'Max MB per email', input('maxmb', { type: 'number', min: '1', placeholder: 'No limit' }))),
             field('p', 'Subject line ({folder}, {date}, {batch}, {total}, {count})',
                 input('subject', { type: 'text' })),
             field('p', 'Forwarding mode', dropdown('mode', [
@@ -1168,6 +1279,9 @@
                 button('approve', 'Approve & Send'), button('cancel', 'Cancel Plan')),
             element('div', buttonRow,
                 button('sent', 'Record Sent'), button('release', 'Release Unsent')),
+            field('p', 'Sent batches (select any that bounced; Ctrl+click for several)',
+                control('history', element('select', fieldStyle), { multiple: true, size: 5 })),
+            button('requeue', 'Resend Bounced'),
             control('log', element('pre',
                 'white-space:pre-wrap;max-height:180px;overflow:auto;background:#f1f3f5;padding:8px',
                 'Ready.'))))
@@ -1190,8 +1304,18 @@
             ? `To: ${state.pending.email}\n${state.pending.summaries.join('\n')}`
             : plan ? describePlan(plan) : '';
 
+        const groups = sentBatches();
+        const shown = groups.map(group => group.time).join();
+        if ($('history').shown !== shown) {
+            // Rebuilding only on changes keeps the user's selection.
+            $('history').shown = shown;
+            $('history').replaceChildren(...groups.map(({ time, keys }) => Object.assign(
+                element('option', '', `${new Date(time).toLocaleString()}, ${keys.length} message(s)` +
+                    (state.batchNames[time] ? `, ${state.batchNames[time]}` : '')), { value: String(time) })));
+        }
+
         const locked = running || !!plan || !!state.pending;
-        for (const id of ['arm', 'start', 'folder', 'filter', 'email', 'batch', 'delay', 'max', 'subject', 'mode', 'dry']) {
+        for (const id of ['arm', 'start', 'folder', 'filter', 'email', 'batch', 'delay', 'max', 'maxmb', 'subject', 'mode', 'dry', 'history', 'requeue']) {
             $(id).disabled = locked;
         }
         $('approve').disabled = $('cancel').disabled = running || !plan;
@@ -1204,6 +1328,7 @@
     $('cancel').onclick = cancelPlan;
     $('sent').onclick = recordSent;
     $('release').onclick = releasePending;
+    $('requeue').onclick = requeueBounced;
 
     $('pause').onclick = () => {
         paused = true;
@@ -1223,6 +1348,7 @@
             migrateLegacyState();
             if (state.mode === 'auto') state.mode = 'attachments';
             $('max').value = state.maxBatches || '';
+            $('maxmb').value = state.maxMb || '';
             $('subject').value = state.subject;
             $('folder').value = state.folder;
             $('filter').value = state.filter;
