@@ -30,12 +30,16 @@
     const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
     const fold = s => norm(s).toLowerCase();
     const DEFAULT_FOLDER = 'Dormspam';
+    const GMAIL = /^[a-z0-9][a-z0-9._+-]*@gmail\.com$/i;
     const FILTERS = {
-        unread: { name: 'Unread only', labels: ['unread', 'unread only'] },
-        all: { name: 'All messages', labels: ['all', 'all messages'] },
+        unread: { name: 'Unread only', menu: 'Unread', labels: ['unread', 'unread only'] },
+        all: { name: 'All messages', menu: 'All', labels: ['all', 'all messages'] },
         flagged: { name: 'Flagged', labels: ['flagged'] },
         toMe: { name: 'To me', labels: ['to me'] },
-        attachments: { name: 'Has attachments', labels: ['has files', 'has attachments', 'with attachments'] },
+        attachments: {
+            name: 'Has attachments', menu: 'Has files',
+            labels: ['has files', 'has attachments', 'with attachments']
+        },
         mentions: { name: 'Mentions me', labels: ['mentions me', '@mentions me', '@mentions'] },
         calendar: { name: 'Has calendar invites', labels: ['has calendar invites', 'has calendar invitations'] }
     };
@@ -63,7 +67,7 @@
 
     function legacyScope(scope) {
         const separator = typeof scope === 'string' ? scope.lastIndexOf('|') : -1;
-        if (separator < 0) return null;
+        if (separator < 0 || !GMAIL.test(scope.slice(separator + 1))) return null;
 
         return {
             folderUrl: scope.slice(0, separator),
@@ -175,18 +179,20 @@
     function verifyView(settings) {
         const selectedFolders = query('[role="treeitem"][aria-selected="true"],' +
             '[aria-current="page"],[aria-current="true"]').filter(el =>
-            el.closest('[role="treeitem"],[role="tree"],nav,[role="navigation"]'));
+            el.closest('[role="treeitem"],[role="tree"]'));
         const folderLabels = selectedFolders.length ? selectedFolders :
-            query('h1,h2,[role="heading"]').filter(el => !el.closest('[role="dialog"],[role="option"],[role="listitem"]'));
+            query('[aria-current="page"],[aria-current="true"],h1,h2,[role="heading"]')
+                .filter(el => !el.closest('nav,[role="navigation"],[role="dialog"],[role="option"],[role="listitem"]'));
         if (!folderLabels.some(el => matchesFolder(el, fold(settings.folder)))) {
             throw new Error(`Open the “${settings.folder}” folder in Outlook first.`);
         }
 
         const active = activeFilter();
         if (active !== settings.filter) {
+            const filter = FILTERS[settings.filter];
             const detail = active ? `Outlook currently shows “${FILTERS[active].name}”.` :
                 'The active Outlook filter could not be verified.';
-            throw new Error(`Select “${FILTERS[settings.filter].name}” in Outlook’s Filter menu. ${detail}`);
+            throw new Error(`Select “${filter.menu || filter.name}” in Outlook’s Filter menu. ${detail}`);
         }
     }
 
@@ -327,7 +333,7 @@
 
         if (!folder) throw new Error('Enter the Outlook folder name.');
         if (!Object.hasOwn(FILTERS, filter)) throw new Error('Choose a message filter.');
-        if (!/^[a-z0-9][a-z0-9._+-]*@gmail\.com$/i.test(email)) {
+        if (!GMAIL.test(email)) {
             throw new Error('Enter a valid Gmail address.');
         }
 
