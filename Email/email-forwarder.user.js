@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Outlook Email Forwarder
 // @namespace    https://github.com/amallar428/Userscripts
-// @version      1.8.0
+// @version      1.9.0
 // @description  Forward Outlook messages in batches from a selected folder after one approval
 // @author       amallar428
 // @match        https://outlook.cloud.microsoft/*
@@ -24,7 +24,9 @@
     const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
     const fold = s => norm(s).toLowerCase();
     const DEFAULT_FOLDER = 'Dormspam';
-    const DEFAULT_SUBJECT = '[{folder}] Forwarded emails {date} – batch {batch} of {total}';
+    const DEFAULT_SUBJECT = '[{folder}] Forwarded emails {date} – batch {batch} of {total} – {run_id}';
+    // Gives rejections time to arrive before the completion email is written.
+    const BOUNCE_WAIT = 3 * 60 * 1000;
     const GMAIL = /^[a-z0-9][a-z0-9._+-]*@gmail\.com$/i;
     const FILTERS = {
         unread: { name: 'Unread only', menu: 'Unread', labels: ['unread', 'unread only'] },
@@ -62,6 +64,8 @@
         handledBounces: {},
         // Messages found to be too large to email on their own: key -> { bytes, summary }.
         tooLarge: {},
+        // The approved forwarding session, kept until its completion email is sent.
+        session: null,
         pending: null
     };
 
@@ -434,9 +438,12 @@
         }
     }
 
-    function rememberBatch(rows, name) {
+    function rememberBatch(rows, name, subjects) {
         state.pending = {
             ...state.armed,
+            runId: state.session?.id,
+            mode: sendMode,
+            subjects: subjects.length ? subjects : rows.map(r => r.subject || r.summary.slice(0, 150)),
             keys: rows.map(r => r.key),
             summaries: rows.map(r => r.summary),
             unread: rows.every(r => r.unread),
@@ -547,12 +554,34 @@
         return row;
     }
 
-    function subjectFor(batch, total, count) {
+    function subjectFor(batch, total, count, runId) {
         const values = {
-            folder: state.folder, batch, total, count,
+            folder: state.folder, batch, total, count, run_id: runId,
             date: new Date().toLocaleDateString('en-CA')
         };
-        return norm(state.subject.replace(/\{(\w+)\}/g, (token, name) => values[name] ?? token));
+        const subject = norm(state.subject.replace(/\{(\w+)\}/g, (token, name) => values[name] ?? token));
+        // The completion email refers to batches by run ID, so custom subjects must include it too.
+        return subject.includes(runId) ? subject : `${subject} – ${runId}`;
+    }
+
+    const endcapSubject = (folder, runId) => `[${folder}] Forwarding Complete – ${runId}`;
+    const pad = n => String(n).padStart(2, '0');
+
+    function newRunId() {
+        const now = new Date();
+        const letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+        const suffix = Array.from({ length: 4 }, () => letters[Math.floor(Math.random() * letters.length)]).join('');
+        return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-` +
+            `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}-${suffix}`;
+    }
+
+    function timestamp(time) {
+        const at = new Date(time);
+        const offset = -at.getTimezoneOffset();
+        const zone = `UTC${offset < 0 ? '-' : '+'}${pad(Math.floor(Math.abs(offset) / 60))}:${pad(Math.abs(offset) % 60)}`;
+        return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ` +
+            `${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())} ` +
+            `${zone} (${Intl.DateTimeFormat().resolvedOptions().timeZone})`;
     }
 
     const megabytes = bytes => (bytes / 1048576).toFixed(1) + ' MB';
@@ -560,7 +589,7 @@
     const GMAIL_MAX = 36 * 1048576;
     const sizeLimit = () => state.maxMb ? state.maxMb * 1048576 : Infinity;
 
-    function describePlan({ batches, size, note, oversized, mode, skippedOnly }) {
+    function describePlan({ batches, size, note, oversized, mode, skippedOnly, runId }) {
         const messages = batches.flat();
         const last = batches.at(-1).length;
         const lines = [
@@ -571,9 +600,10 @@
             `To: ${state.email}`
         ];
         if (mode === 'attachments') {
-            lines.push(`Subject: ${subjectFor(1, batches.length, batches[0].length)}`);
+            lines.push(`Subject: ${subjectFor(1, batches.length, batches[0].length, runId)}`);
             if (state.maxMb) lines.push(`Size limit: ${state.maxMb} MB each. Emails that reach it hold fewer messages, which can add emails.`);
         }
+        lines.push(`Then one completion email: ${endcapSubject(state.folder, runId)}`);
         if (note) lines.push(note);
         if (oversized.length) {
             lines.push('', `Skipping ${oversized.length} message(s) too large to email:`,
@@ -595,7 +625,7 @@
     // Counts the messages and prepares a plan. Nothing is selected or sent until it is approved.
     // With skippedOnly, it plans normal forwards of the messages that were too large for a batch.
     async function run(skippedOnly = false) {
-        if (running || plan || state.pending) return;
+        if (running || plan || state.pending || state.session) return;
 
         running = true;
         paused = false;
@@ -659,7 +689,8 @@
             for (let i = 0; i < messages.length; i += size) batches.push(messages.slice(i, i + size));
             const proposed = {
                 batches, size, mode, skippedOnly,
-                oversized: matching().filter(oversized).map(r => state.tooLarge[r.key]),
+                runId: newRunId(),
+                oversized: matching().filter(oversized).map(r => ({ key: r.key, ...state.tooLarge[r.key] })),
                 note: filterVerified || unreadOnly || state.filter === 'all' ? '' : unreadableFilterNote()
             };
             const unavailable = messages.filter(r => !r.selectable).length;
@@ -852,15 +883,25 @@
             (seen.size ? ` (drag data: ${[...seen].join(', ')}).` : '.'));
     }
 
-    // Returns the combined size of the ticked messages.
+    // Returns the combined size and the subjects of the ticked messages.
     async function measureSelection(keys) {
-        const { source, data, bytes, fields } = await pickUpSelection(keys);
+        const { source, data, bytes, fields, subjects } = await pickUpSelection(keys);
         fireDrag(source, 'dragend', data);
         if (bytes === null) {
             throw new Error(`Outlook didn’t report message sizes (drag fields: ${fields.join(', ') || 'none'}). ` +
                 'Clear “Max MB per email” to send without the size check.');
         }
-        return bytes;
+        return { bytes, subjects };
+    }
+
+    // The subject present in subjects but not in known, when there is exactly one.
+    function addedSubject(subjects, known) {
+        const rest = [...subjects];
+        for (const subject of known) {
+            const at = rest.indexOf(subject);
+            if (at >= 0) rest.splice(at, 1);
+        }
+        return rest.length === 1 ? rest[0] : undefined;
     }
 
     // Ticks messages from the front of the queue, tallying their size, and stops before the
@@ -872,6 +913,7 @@
         let bytes = 0;
         let skipped = 0;
         let missing = 0;
+        let known = [];
 
         while (queue.length && batch.length < size && missing < size) {
             checkpoint();
@@ -879,6 +921,7 @@
             if (bytes + (message.bytes || 0) > limit) break;
             if (!await locateRow(message)) {
                 log(`Skipped, no longer in the list: ${message.summary.slice(0, 80)}`);
+                markMessage(message, 'skipped', 'no longer in the list');
                 queue.shift();
                 missing++;
                 continue;
@@ -889,8 +932,9 @@
             checkpoint();
             keys.add(message.key);
             if (limit < Infinity) {
-                const total = await measureSelection(keys);
+                const { bytes: total, subjects } = await measureSelection(keys);
                 message.bytes = total - bytes;
+                message.subject = addedSubject(subjects, known) || message.subject;
                 if (total > limit) {
                     await setRowSelection(message.key, false);
                     checkpoint();
@@ -899,7 +943,10 @@
                     if (message.bytes <= limit) break;
 
                     // Remembered, so later reviews leave it out from the start.
-                    state.tooLarge[message.key] = { bytes: message.bytes, summary: message.summary.slice(0, 80) };
+                    state.tooLarge[message.key] = {
+                        bytes: message.bytes, summary: message.summary.slice(0, 80), subject: message.subject
+                    };
+                    markMessage(message, 'skipped', `too large, ${megabytes(message.bytes)}`);
                     save();
                     log(`Skipped, too large to email (${megabytes(message.bytes)}): ${message.summary.slice(0, 80)}`);
                     queue.shift();
@@ -907,12 +954,14 @@
                     continue;
                 }
                 bytes = total;
+                known = subjects;
             }
             batch.push(message);
             queue.shift();
         }
         return { batch, keys, bytes, skipped };
     }
+
     async function openNewDraft() {
         const create = buttons(/^new (?:e-?mail|mail|message)$/i)[0];
         if (create) {
@@ -1017,6 +1066,7 @@
         }
         picked.clear();
     }
+
     function restoreUnread(p) {
         // Only unread-only batches can safely have their unread status restored.
         if (p.filter !== 'unread' || p.folderUrl !== folderUrl() || draftOpen()) return;
@@ -1036,6 +1086,13 @@
         const sentAt = Date.now();
         for (const key of p.keys) history[key] = sentAt;
         if (p.name) state.batchNames[sentAt] = p.name;
+        const session = state.session;
+        if (session && session.id === p.runId) {
+            session.sent.push({ name: p.name, mode: p.mode, time: sentAt, count: p.keys.length, subjects: p.subjects });
+            for (const message of session.messages) {
+                if (p.keys.includes(message.key)) message.status = p.mode === 'attachments' ? 'attached' : 'individual';
+            }
+        }
         state.pending = null;
         save();
         update();
@@ -1091,11 +1148,28 @@
         return at >= 0 && !/\d/.test(text[at + name.length] || '');
     }
 
+    // Collects unhandled rejection emails from the open folder: row key -> text.
+    async function scanBounces() {
+        const bounces = new Map();
+        let quiet = 0;
+        await sweepRows(rows => {
+            const before = bounces.size;
+            for (const row of rows) {
+                const text = norm(row.element.innerText);
+                if (BOUNCE.test(text) && !state.handledBounces[row.key]) bounces.set(row.key, text);
+            }
+            // Rejections arrive soon after sending, so there's no need to scan years of mail.
+            quiet = bounces.size > before ? 0 : quiet + 1;
+            return quiet >= 12;
+        }, true, () => {});
+        return bounces;
+    }
+
     // Finds rejection emails in the open folder and re-queues the batches they refer to.
     async function checkBounces() {
-        if (running || plan || state.pending) return;
+        if (running || plan || state.pending || state.session) return;
 
-        const bounces = new Map();
+        let bounces;
         running = true;
         paused = false;
         update();
@@ -1105,17 +1179,7 @@
                 throw new Error('Open your Inbox in Outlook, then click Check for Bounces again.');
             }
             log('Looking for rejected batches in the open folder.');
-            let quiet = 0;
-            await sweepRows(rows => {
-                const before = bounces.size;
-                for (const row of rows) {
-                    const text = norm(row.element.innerText);
-                    if (BOUNCE.test(text) && !state.handledBounces[row.key]) bounces.set(row.key, text);
-                }
-                // Rejections arrive soon after sending, so there's no need to scan years of mail.
-                quiet = bounces.size > before ? 0 : quiet + 1;
-                return quiet >= 12;
-            }, true, () => {});
+            bounces = await scanBounces();
         } catch (error) {
             log('STOP: ' + error.message);
             return;
@@ -1179,6 +1243,235 @@
         log(`Re-queued: ${entries.map(entry => entry.name).join(', ')}. Go back to “${state.armed.folder}” and click Review Batches.`);
     }
 
+    function markMessage({ key, subject }, status, reason) {
+        const entry = state.session?.messages.find(message => message.key === key);
+        if (entry) Object.assign(entry, { status, reason, text: subject || entry.text });
+    }
+
+    function startSession({ batches, oversized, runId }) {
+        const entry = ({ key, subject, summary }) => ({ key, text: subject || summary.slice(0, 150) });
+        state.session = {
+            id: runId,
+            folder: state.folder,
+            folderUrl: state.armed.folderUrl,
+            email: state.email,
+            started: Date.now(),
+            completed: null,
+            problem: '',
+            sent: [],
+            messages: [
+                ...batches.flat().map(entry),
+                // Known oversized messages were left out of the plan but still need reporting.
+                ...oversized.map(r => ({ ...entry(r), status: 'skipped', reason: `too large, ${megabytes(r.bytes)}` }))
+            ]
+        };
+        save();
+    }
+
+    function sessionReport(session) {
+        const having = status => session.messages.filter(message => message.status === status);
+        const [attached, individual, skipped, failed] = ['attached', 'individual', 'skipped', 'failed'].map(having);
+        const unsent = session.messages.filter(message => !message.status);
+        const bounced = session.sent.filter(email => email.bounced);
+        const sum = emails => emails.reduce((total, email) => total + email.count, 0);
+        const forwarded = attached.length + individual.length;
+        const batches = session.sent.filter(email => email.mode === 'attachments');
+        const singles = session.sent.filter(email => email.mode !== 'attachments');
+        const short = text => norm(text).slice(0, 150);
+        const complete = forwarded === session.messages.length && !bounced.length;
+
+        const lines = [
+            `Run ID: ${session.id}`,
+            `Status: ${complete ? 'Complete' : forwarded ? 'Partially successful' : 'Nothing was forwarded'}`,
+            `Source folder: ${session.folder}`,
+            `Started: ${timestamp(session.started)}`,
+            `Completed: ${timestamp(session.completed || Date.now())}`
+        ];
+        if (session.problem) lines.push(`Stopped early: ${session.problem}`);
+        lines.push('', 'TOTALS',
+            `Original messages selected: ${session.messages.length}`,
+            `Batches sent: ${batches.length}`,
+            `Messages forwarded as attachments: ${attached.length}`,
+            `Messages forwarded individually: ${individual.length}`,
+            `Messages skipped: ${skipped.length}`,
+            `Messages failed: ${failed.length}`,
+            `Messages not attempted: ${unsent.length}`,
+            `Messages bounced: ${session.bouncesChecked ? `${sum(bounced)} (checked ${timestamp(session.bouncesChecked)})` :
+                session.sent.length ? `not checked (${session.bounceNote || 'the check did not finish'})` : '0'}`,
+            `Messages expected in Gmail: ${forwarded - sum(bounced)}`,
+            'Selected = attachments + individual + skipped + failed + not attempted. Bounced messages were forwarded, then rejected.');
+
+        const list = (title, items) => {
+            if (items.length) lines.push('', `${title} (${items.length})`, ...items.map(item => `• ${item}`));
+        };
+        const describe = message => short(message.text) + (message.reason ? ` [${message.reason}]` : '');
+        list('FORWARDED INDIVIDUALLY', singles.map(email => short(email.name) + (email.bounced ? ' [bounced]' : '')));
+        list('SKIPPED', skipped.map(describe));
+        list('FAILED', failed.map(describe));
+        list('BOUNCED', bounced.flatMap(email => email.subjects.map(subject =>
+            short(subject) + (email.mode === 'attachments' ? ` [in: ${email.name}]` : ''))));
+        list('NOT ATTEMPTED', unsent.map(describe));
+
+        if (batches.length) lines.push('', 'BATCH MANIFEST');
+        for (const email of batches) {
+            lines.push('', `${email.name} [${email.count} message(s)${email.bounced ? ', bounced' : ''}]`,
+                ...email.subjects.map((subject, i) => `[${i + 1}] ${short(subject)}`));
+        }
+        lines.push('', `End of report ${session.id}`);
+        return lines.join('\n');
+    }
+
+    function folderItem(name) {
+        const items = query('[role="treeitem"],[data-folder-name]');
+        const text = new RegExp(`^${fold(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\W*[\\d,.]+.*)?$`);
+        return items.find(el => fold(el.getAttribute('data-folder-name')) === fold(name)) ||
+            items.find(el => text.test(fold(label(el))));
+    }
+
+    // Waits for rejections, then looks for this session's in the Inbox and returns to the source folder.
+    async function findSessionBounces(session) {
+        if (!session.sent.length || session.bouncesChecked) return;
+
+        const until = session.sent.at(-1).time + BOUNCE_WAIT;
+        if (Date.now() < until) {
+            log('Waiting up to 3 minutes for rejections, then sending the completion email. Click Pause to hold it.');
+        }
+        while (Date.now() < until) {
+            checkpoint();
+            await sleep(1000);
+        }
+
+        const inSource = () => folderUrl() === session.folderUrl;
+        const separate = fold(session.folder) !== 'inbox';
+        try {
+            if (separate) {
+                const inbox = folderItem('Inbox');
+                if (!inbox) throw new Error('Inbox was not found in the folder pane');
+                inbox.click();
+                if (!await waitFor(() => !inSource(), 50)) throw new Error('Inbox did not open');
+                // The previous folder's rows can stay up briefly.
+                await sleep(2000);
+            }
+            if (!await waitFor(() => getRows().length, 50)) throw new Error('Inbox did not load');
+
+            for (const text of (await scanBounces()).values()) {
+                // The longest name wins, since one subject can be the start of another.
+                const email = session.sent.filter(item => !item.bounced && mentions(text, item.name))
+                    .sort((a, b) => b.name.length - a.name.length)[0];
+                if (email) email.bounced = true;
+            }
+            session.bouncesChecked = Date.now();
+        } catch (error) {
+            if (paused) throw error;
+            session.bounceNote = error.message;
+            log(`Could not check for bounces: ${error.message}. The completion email will say so.`);
+        } finally {
+            save();
+            if (separate && !inSource()) folderItem(session.folder)?.click();
+        }
+        await sleep(2000);
+    }
+
+    async function setBody(text) {
+        const body = messageBody();
+        if (!body) throw new Error('Could not find the draft’s message body.');
+        body.focus();
+        const lines = text.split('\n');
+        for (let i = 0; i < lines.length; i += 40) {
+            checkpoint();
+            document.execCommand('insertText', false, (i ? '\n' : '') + lines.slice(i, i + 40).join('\n'));
+            await sleep(50);
+        }
+        await sleep(500);
+
+        // Outlook can reformat small details, so this checks both ends and the overall length.
+        const squash = value => String(value || '').replace(/\s+/g, '');
+        const written = squash(messageBody()?.textContent);
+        if (!written.includes(squash(lines[0])) || !written.includes(squash(lines.at(-1))) ||
+            written.length < squash(text).length * 0.95) {
+            throw new Error('Could not confirm the completion email’s text.');
+        }
+    }
+
+    async function sendEndcap(session) {
+        await waitFor(() => getRows().length, 25);
+        await openNewDraft();
+        const subject = endcapSubject(session.folder, session.id);
+        await setSubject(subject);
+        await setRecipient(session.email);
+        await setBody(sessionReport(session));
+        checkpoint();
+
+        const recipients = draftRecipients();
+        if (recipients.length !== 1 || recipients[0] !== session.email) {
+            throw new Error(`Could not confirm the recipient (found: ${recipients.join(', ') || 'none'}).`);
+        }
+        if (norm(readDraft()?.subject?.value) !== subject) throw new Error('Could not confirm the subject line.');
+        await submitDraft(() => {
+            // Saved first, so a retry can warn that this may already have been sent.
+            session.endcapClicked = true;
+            save();
+        });
+    }
+
+    // Ends the approved session with its one completion email.
+    async function completeSession() {
+        const session = state.session;
+        if (!session || running || state.pending) return;
+        if (session.endcapClicked && !confirm('Outlook may already have sent this completion email. ' +
+            'Check Sent Items first. Send it again?')) return;
+
+        running = true;
+        paused = false;
+        update();
+        try {
+            if (!session.completed) {
+                session.completed = Date.now();
+                session.problem = 'Outlook was refreshed or closed during the run.';
+            }
+            save();
+            if (draftOpen()) throw new Error('An email draft is still open.');
+            await findSessionBounces(session);
+            await sendEndcap(session);
+
+            const bounced = session.sent.filter(email => email.bounced).length;
+            state.session = null;
+            save();
+            log(`Completion email sent for run ${session.id}.` +
+                (bounced ? ` ${bounced} email(s) bounced. Open your Inbox and click Check for Bounces to re-queue them.` : ''));
+        } catch (error) {
+            log(`STOP: ${error.message} The completion email is not confirmed as sent. ` +
+                'Discard any open draft, then click Send Completion Email.');
+        } finally {
+            running = false;
+            update();
+        }
+    }
+
+    function discardCompletion() {
+        if (!state.session || running || state.pending) return;
+        if (!confirm(`Close run ${state.session.id} without sending its completion email?`)) return;
+        log(`Closed run ${state.session.id} without a completion email.`);
+        state.session = null;
+        save();
+        update();
+    }
+
+    async function submitDraft(beforeClick) {
+        const send = await waitFor(() => buttons(SEND)[0], 25);
+        if (!send) throw new Error('Outlook’s Send button stayed disabled.');
+        beforeClick();
+        send.click();
+
+        // A click that leaves the draft open has not sent it.
+        for (let attempt = 0, closed = 0; attempt < 150; attempt++) {
+            await sleep(200);
+            closed = draftOpen() ? 0 : closed + 1;
+            if (closed >= 3) return;
+        }
+        throw new Error('The draft is still open.');
+    }
+
     // Fills and sends one email from the front of the queue.
     async function sendBatch(queue, number, size) {
         if (!await waitFor(() => getRows().length, 75)) throw new Error('Outlook’s message list didn’t come back.');
@@ -1216,7 +1509,7 @@
 
             // The size limit can add emails, so the total is updated as sizes become known.
             const total = Math.min(state.maxBatches || Infinity, number + Math.ceil(queue.length / size));
-            const subject = subjectFor(number, total, batch.length);
+            const subject = subjectFor(number, total, batch.length, state.session.id);
             if (attachments) await setSubject(subject);
             await setRecipient(state.email);
             if (attachments) {
@@ -1249,25 +1542,16 @@
                 if (count > batch.length) log(`Outlook attached ${count} items, likely because of conversation threads.`);
             }
 
-            const send = await waitFor(() => buttons(SEND)[0], 25);
-            if (!send) throw new Error('Outlook’s Send button stayed disabled.');
-
             // The draft's own subject lets Check for Bounces recognize a rejected forward.
-            rememberBatch(batch, attachments ? subject : norm(draft.subject?.value) || batch[0].summary.slice(0, 80));
-            sendClicked = true;
-            send.click();
-
-            // A click that leaves the draft open has not sent it.
-            for (let attempt = 0, closed = 0; attempt < 150; attempt++) {
-                await sleep(200);
-                closed = draftOpen() ? 0 : closed + 1;
-                if (closed < 3) continue;
-                restoreUnread(state.pending);
-                recordBatch();
-                log(`Sent ${number} of ${total} (${batch.length} message(s)${measured}).`);
-                return { sent: true, skipped };
-            }
-            throw new Error('The draft is still open.');
+            const name = attachments ? subject : norm(draft.subject?.value) || batch[0].summary.slice(0, 80);
+            await submitDraft(() => {
+                rememberBatch(batch, name, attachments ? subjects : [name]);
+                sendClicked = true;
+            });
+            restoreUnread(state.pending);
+            recordBatch();
+            log(`Sent ${number} of ${total} (${batch.length} message(s)${measured}).`);
+            return { sent: true, skipped };
         } catch (error) {
             throw new Error(error.message + (sendClicked ?
                 ' Check Sent Items, then click Record Sent or Release Unsent.' :
@@ -1276,11 +1560,14 @@
     }
 
     async function approve() {
-        if (!plan || running || state.pending) return;
+        if (!plan || running || state.pending || state.session) return;
 
         const { batches, size } = plan;
         sendMode = plan.mode;
-        const queue = batches.flat();
+        const messages = batches.flat();
+        const queue = [...messages];
+        startSession(plan);
+        const session = state.session;
         const limit = state.maxBatches || Infinity;
         plan = null;
         running = true;
@@ -1303,10 +1590,23 @@
                 (queue.length ? ` ${queue.length} planned message(s) are left for the next run.` : ''));
         } catch (error) {
             log('STOP: ' + error.message);
+            session.problem = error.message;
+            if (!error.message.startsWith('Paused.')) {
+                // Messages taken from the queue without being sent belong to the batch that failed.
+                const open = new Set([...queue.map(r => r.key), ...(state.pending?.keys || [])]);
+                for (const message of messages) {
+                    const entry = session.messages.find(r => r.key === message.key);
+                    if (!entry.status && !open.has(message.key)) markMessage(message, 'failed', 'its batch could not be sent');
+                }
+            }
         } finally {
+            session.completed = Date.now();
+            save();
             running = false;
             update();
         }
+        if (state.pending) log('The completion email will be sent after you resolve this batch.');
+        else await completeSession();
     }
 
     function cancelPlan() {
@@ -1316,7 +1616,7 @@
         log('Plan canceled. Nothing was sent.');
     }
 
-    function recordSent() {
+    async function recordSent() {
         if (!state.pending || running) return;
 
         if (!confirm(
@@ -1327,24 +1627,27 @@
         const count = state.pending.keys.length;
         recordBatch();
         log(`Recorded ${count} forwarded message(s).`);
+        await completeSession();
     }
 
-    function releasePending() {
+    async function releasePending() {
         if (!state.pending || running) return;
 
         if (confirm(
             'Confirm this batch was NOT sent. ' +
             'Discard any unsent draft and clear the Outlook selection first.'
         )) {
+            for (const key of state.pending.keys) markMessage({ key }, 'failed', 'reported as not sent');
             state.pending = null;
             save();
             update();
             log('Unsent batch released.');
+            await completeSession();
         }
     }
 
     async function arm() {
-        if (running || plan || state.pending) return;
+        if (running || plan || state.pending || state.session) return;
 
         running = true;
         paused = false;
@@ -1441,7 +1744,7 @@
             element('div', 'display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px',
                 field('div', 'Max batches (blank = all)', input('max', { type: 'number', min: '1' })),
                 field('div', 'Max MB per email', input('maxmb', { type: 'number', min: '1', placeholder: 'No limit' }))),
-            field('p', 'Subject line ({folder}, {date}, {batch}, {total}, {count})',
+            field('p', 'Subject line ({folder}, {date}, {batch}, {total}, {count}, {run_id})',
                 input('subject', { type: 'text' })),
             field('p', 'Forwarding mode', dropdown('mode', [
                 ['attachments', 'Batches, as email attachments'],
@@ -1458,6 +1761,8 @@
                 button('approve', 'Approve & Send'), button('cancel', 'Cancel Plan')),
             element('div', buttonRow,
                 button('sent', 'Record Sent'), button('release', 'Release Unsent')),
+            element('div', buttonRow,
+                button('endcap', 'Send Completion Email'), button('dropcap', 'Skip Completion Email')),
             field('p', 'Sent batches (select any that bounced; Ctrl+click for several)',
                 control('history', element('select', fieldStyle), { multiple: true, size: 5 })),
             element('div', buttonRow,
@@ -1476,13 +1781,15 @@
         $('status').textContent =
             (running ? 'Working' :
                 state.pending ? 'Was this batch sent?' :
+                    state.session ? 'Completion email not sent' :
                     plan ? 'Waiting for approval' :
                         paused ? 'Paused' : 'Idle') +
             (source ? ` | ${source.folder} | Forwarded: ${count}` : ' | Folder not armed');
 
         $('pending').textContent = state.pending
             ? `To: ${state.pending.email}\n${state.pending.summaries.join('\n')}`
-            : plan ? describePlan(plan) : '';
+            : plan ? describePlan(plan)
+                : state.session && !running ? sessionReport(state.session) : '';
 
         const groups = sentBatches();
         const shown = groups.map(group => group.time).join();
@@ -1494,12 +1801,13 @@
                     (state.batchNames[time] ? `, ${state.batchNames[time]}` : '')), { value: String(time) })));
         }
 
-        const locked = running || !!plan || !!state.pending;
+        const locked = running || !!plan || !!state.pending || !!state.session;
         for (const id of ['arm', 'start', 'skipped', 'folder', 'filter', 'email', 'batch', 'delay', 'max', 'maxmb', 'subject', 'mode', 'dry', 'history', 'requeue', 'bounces']) {
             $(id).disabled = locked;
         }
         $('approve').disabled = $('cancel').disabled = running || !plan;
         $('sent').disabled = $('release').disabled = running || !state.pending;
+        $('endcap').disabled = $('dropcap').disabled = running || !!state.pending || !state.session;
     }
 
     $('arm').onclick = arm;
@@ -1509,6 +1817,8 @@
     $('cancel').onclick = cancelPlan;
     $('sent').onclick = recordSent;
     $('release').onclick = releasePending;
+    $('endcap').onclick = completeSession;
+    $('dropcap').onclick = discardCompletion;
     $('requeue').onclick = requeueBounced;
     $('bounces').onclick = checkBounces;
 
