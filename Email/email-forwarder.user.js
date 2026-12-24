@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Outlook Email Forwarder
 // @namespace    https://github.com/amallar428/Userscripts
-// @version      1.9.0
+// @version      1.9.1
 // @description  Forward Outlook messages in batches from a selected folder after one approval
 // @author       amallar428
 // @match        https://outlook.cloud.microsoft/*
@@ -799,17 +799,19 @@
         await sleep(300);
     }
 
+    function pressKey(target, key) {
+        for (const type of ['keydown', 'keypress', 'keyup']) {
+            target.dispatchEvent(new KeyboardEvent(type, { ...key, which: key.keyCode, bubbles: true, cancelable: true }));
+        }
+    }
+
     async function setRecipient(email) {
         if (draftRecipients().length) return;
         const { to } = readDraft();
         to.focus();
         document.execCommand('insertText', false, email);
         await sleep(1000);
-        for (const type of ['keydown', 'keypress', 'keyup']) {
-            to.dispatchEvent(new KeyboardEvent(type, {
-                key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true
-            }));
-        }
+        pressKey(to, { key: 'Enter', code: 'Enter', keyCode: 13 });
         if (await waitFor(() => draftRecipients().length, 10)) return;
         to.blur();
         await waitFor(() => draftRecipients().length, 15);
@@ -969,11 +971,7 @@
         } else {
             // “N” is Outlook’s keyboard shortcut for a new message.
             const target = getRows()[0]?.element || document.body;
-            for (const type of ['keydown', 'keypress', 'keyup']) {
-                target.dispatchEvent(new KeyboardEvent(type, {
-                    key: 'n', code: 'KeyN', keyCode: 78, which: 78, bubbles: true, cancelable: true
-                }));
-            }
+            pressKey(target, { key: 'n', code: 'KeyN', keyCode: 78 });
         }
         if (await waitFor(() => readDraft() && messageBody(), 75)) return;
 
@@ -1009,7 +1007,9 @@
         return accepted;
     }
 
-    async function openForward(keys) {
+    // Opens a normal forward of one message. Returns the reason if Outlook offers no way to.
+    async function openForward(message) {
+        const keys = new Set([message.key]);
         const action = () => buttons(/^forward$/i).find(el => !el.closest('[role="option"]'));
         const row = getRows().find(r => keys.has(r.key) && selected(r));
         if (!row) throw new Error('The selected messages are no longer visible.');
@@ -1033,11 +1033,30 @@
         if (!command) {
             const items = query('[role="menuitem"]');
             const seen = items.map(label).filter(Boolean).slice(0, 30).join(', ');
-            items[0]?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-            throw new Error('Outlook didn’t offer “Forward”. ' +
-                (seen ? `Its menu showed: ${seen}.` : 'Its right-click menu didn’t open.'));
+            if (items[0]) pressKey(items[0], { key: 'Escape', code: 'Escape', keyCode: 27 });
+            await sleep(300);
+            await setRowSelection(message.key, true);
+            checkpoint();
+
+            // The menu can lack Forward, so this tries Outlook's keyboard shortcut, Ctrl+Shift+F.
+            const target = getRows().find(r => r.key === message.key)?.element || row.element;
+            pressKey(target, { key: 'F', code: 'KeyF', keyCode: 70, ctrlKey: true, shiftKey: true });
+            if (!await waitFor(readDraft, 40)) {
+                return 'Outlook didn’t offer “Forward”, and its keyboard shortcut didn’t open a draft. ' +
+                    (seen ? `Its menu showed: ${seen}.` : 'Its right-click menu didn’t open.');
+            }
+
+            // The shortcut names no message, so make sure the draft is for the right one.
+            const plain = text => fold(text).replace(/^(?:(?:fwd?|re)\s*:\s*)+/, '').replace(/[^\p{L}\p{N}]/gu, '');
+            const subject = await waitFor(() => plain(readDraft()?.subject?.value), 25);
+            if (!subject || !plain(message.summary).includes(subject.slice(0, 40))) {
+                throw new Error('Could not confirm that the draft forwards the planned message.');
+            }
+            return '';
         }
         command.click();
+        if (!await waitFor(readDraft, 75)) throw new Error('The forwarding draft didn’t open in this tab.');
+        return '';
     }
 
     async function clearSelection() {
@@ -1503,8 +1522,14 @@
                 await openNewDraft();
                 accepted = await dropOnDraft(drag);
             } else {
-                await openForward(keys);
-                if (!await waitFor(readDraft, 75)) throw new Error('The forwarding draft didn’t open in this tab.');
+                const problem = await openForward(batch[0]);
+                if (problem) {
+                    // No draft opened, so the remaining messages can still be forwarded.
+                    markMessage(batch[0], 'failed', 'Outlook offered no way to forward it');
+                    save();
+                    log(`Not forwarded: ${batch[0].summary.slice(0, 80)}. ${problem}`);
+                    return { sent: false, skipped };
+                }
             }
 
             // The size limit can add emails, so the total is updated as sizes become known.
